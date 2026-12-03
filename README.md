@@ -2,7 +2,9 @@
 
 面向小米平板9 Pro Max DP-in模式的macOS HID笔输入适配工具，使触控笔在Mac上实现精确坐标映射、点击与拖动，并为已获取Root权限的设备提供原生多指触控与悬浮触控键盘支持。
 
-![MiPad2Mac图标](assets/branding/mipad2mac-app-icon-v8.png)
+<p>
+  <img src="assets/branding/mipad2mac-app-icon-v8.png" alt="MiPad2Mac图标" width="128">
+</p>
 
 显示画面沿用原有USB-C DisplayPort视频链路，MiPad2Mac仅在用户态处理HID输入，不采集画面，亦不安装内核扩展。
 
