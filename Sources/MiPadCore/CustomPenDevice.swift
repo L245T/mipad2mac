@@ -15,7 +15,7 @@ public struct CustomPenDevice: Codable, Equatable, Identifiable {
     }
     public init?(vendorID: Int, productID: Int, usagePage: Int, usage: Int,
                  manufacturer: String?, product: String?, descriptor: Data) {
-        guard usagePage == PenDeviceIdentity.usagePage, usage == PenDeviceIdentity.usage,
+        guard usagePage == PenDeviceIdentity.usagePage, PenDeviceIdentity.supportedUsages.contains(usage),
               let product else { return nil }
         id = UUID(); self.vendorID = vendorID; self.productID = productID
         self.manufacturer = manufacturer; self.product = product; self.descriptor = descriptor

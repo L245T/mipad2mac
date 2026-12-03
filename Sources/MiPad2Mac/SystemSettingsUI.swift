@@ -44,6 +44,8 @@ final class SettingsPresentation: ObservableObject {
             app.captureLabel.stringValue, app.rateTestLabel.stringValue,
             app.screenPicker.itemTitles.joined(), String(app.screenPicker.indexOfSelectedItem),
             String(app.enabled), String(app.output.tabletEnabled), String(app.output.momentumEnabled), String(app.monitoring),
+            String(app.fingerTouchEnabled), String(app.rootTouchHelper.autoInjectEnabled), app.rootTouchHelper.state.summary, String(app.reader.touchSupported),
+            String(app.output.touchPreferences.naturalScrolling), String(app.output.touchPreferences.twoFingerZoomEnabled), app.output.touchPreferences.threeFingerMode.rawValue, app.output.touchPreferences.longPressAction.rawValue, String(app.output.touchPreferences.fourFingerPinchEnabled), String(app.output.touchPreferences.palmRejectionEnabled),
             String(app.output.buttonPreferences.radius),
             app.output.defaultApplicationMode.rawValue,
             app.output.configuredProfiles.map { "\($0.bundleID):\($0.name):\($0.mode.rawValue)" }.joined(separator: "|"),
@@ -263,9 +265,71 @@ struct SettingsDetail: View {
                 }
             } header: { Text("长按右键") } footer: { EmptyView() }
             SettingsSection("手指输入") {
-                LabeledContent("状态") {
-                    Text("暂不支持").foregroundStyle(.secondary)
-                    ExplanationButton(text: "DP-in连接时，小米平板当前固件根据USB-C连接的厂商标识识别Mac，并进入Mac分支。该分支不传输手指触摸数据，MiPad2Mac无法从硬件连接获取这些数据，因此暂不支持手指输入。", label: "手指输入暂不支持的原因")
+                Toggle("启用手指输入", isOn: Binding(
+                    get: { app.fingerTouchEnabled },
+                    set: { value in model.act { app.setFingerTouchEnabled(value) } }
+                ))
+                Toggle("自然滚动方向", isOn: Binding(
+                    get: { app.output.touchPreferences.naturalScrolling },
+                    set: { value in model.act { app.output.touchPreferences.naturalScrolling = value } }
+                )).disabled(!app.fingerTouchEnabled)
+                Toggle("双指捏合缩放", isOn: Binding(
+                    get: { app.output.touchPreferences.twoFingerZoomEnabled },
+                    set: { value in model.act { app.output.touchPreferences.twoFingerZoomEnabled = value } }
+                )).disabled(!app.fingerTouchEnabled)
+                Picker("单指长按", selection: Binding(
+                    get: { app.output.touchPreferences.longPressAction },
+                    set: { value in model.act { app.output.touchPreferences.longPressAction = value } }
+                )) {
+                    ForEach(FingerLongPressAction.allCases, id: \.self) { action in
+                        Text(action.title).tag(action)
+                    }
+                }.disabled(!app.fingerTouchEnabled)
+                Picker("三指手势", selection: Binding(
+                    get: { app.output.touchPreferences.threeFingerMode },
+                    set: { value in model.act { app.output.touchPreferences.threeFingerMode = value } }
+                )) {
+                    ForEach(ThreeFingerGestureMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }.disabled(!app.fingerTouchEnabled)
+                Toggle("四指捏合／张开（启动台／显示桌面）", isOn: Binding(
+                    get: { app.output.touchPreferences.fourFingerPinchEnabled },
+                    set: { value in model.act { app.output.touchPreferences.fourFingerPinchEnabled = value } }
+                )).disabled(!app.fingerTouchEnabled)
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("笔手防误触与边缘过滤", isOn: Binding(
+                        get: { app.output.touchPreferences.palmRejectionEnabled },
+                        set: { value in model.act { app.output.touchPreferences.palmRejectionEnabled = value } }
+                    )).disabled(!app.fingerTouchEnabled)
+                    settingDescription("触控笔使用及抬笔后 0.3 秒内屏蔽手指输入，同时过滤屏幕极边缘的静止握持手指。")
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("检测到 Root 时自动注入", isOn: Binding(
+                        get: { app.rootTouchHelper.autoInjectEnabled },
+                        set: { value in model.act { app.setFingerTouchAutoInject(value) } }
+                    ))
+                    settingDescription("平板开启 USB 调试并具备 Root 时，在内存临时解锁原生 914 字节多指 + 笔 HID；不修改系统分区，重启平板自动还原。")
+                }
+                LabeledContent("Root 与触控状态") {
+                    HStack(spacing: 8) {
+                        Text(app.rootTouchHelper.state.summary)
+                            .foregroundStyle(fingerTouchStatusColor)
+                            .multilineTextAlignment(.trailing)
+                        if app.rootTouchHelper.state == .rootedNotDeployed {
+                            Button("立即注入") {
+                                model.act { app.checkOrDeployRootTouch(forceDeploy: true) }
+                            }
+                            .controlSize(.small)
+                        } else {
+                            Button("重新检测") {
+                                model.act { app.checkOrDeployRootTouch(forceDeploy: false) }
+                            }
+                            .controlSize(.small)
+                            .disabled(app.rootTouchHelper.state.isChecking)
+                        }
+                        ExplanationButton(text: "小米平板固件默认检测到 Mac 的 USB-PD 标识后会隐藏多点触控描述符。\n\n已 Root 并开启 USB 调试的平板，可由 MiPad2Mac 通过内存级 bind-mount 临时解除该屏蔽（仅改 1 字节路径特征，不改动 /odm 分区、不影响快充，重启自动恢复）。未 Root 的平板将保持纯触控笔模式。", label: "手指输入与 Root 自动注入说明")
+                    }
                 }
             }
         }
@@ -274,6 +338,14 @@ struct SettingsDetail: View {
         longPressHelpState.prepare(for: app.window)
         longPressHelpState.section = section
         longPressHelpState.shown = true
+    }
+    private var fingerTouchStatusColor: Color {
+        switch app.rootTouchHelper.state {
+        case .activeNativeTouch, .deployedReady: return .green
+        case .deployedNeedsReenterDPIn, .rootedNotDeployed: return .orange
+        case .failed: return .red
+        default: return .secondary
+        }
     }
     private var jitterValueLabel: String {
         let level = app.output.longPress.jitterFilter

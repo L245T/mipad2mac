@@ -10,6 +10,7 @@ let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionS
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     let reader = HIDReader()
     let output = PointerOutput()
+    let rootTouchHelper = TabletRootTouchHelper()
     var permissionPage: PermissionPage!
     var tabs: SystemSettingsController!
     var automaticControl = AutomaticControl()
@@ -61,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     let enableButton = NSButton(title: "启用鼠标控制", target: nil, action: nil)
     var displays: [CGDirectDisplayID] = []
     var enabled = false
+    var fingerTouchEnabled = UserDefaults.standard.object(forKey: "fingerTouchEnabled") as? Bool ?? true
     var latestSample: Sample?
     var timer: Timer?
     var sleepObserver: NSObjectProtocol?
@@ -97,6 +99,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             self.latestSample = sample
             if self.enabled { self.output.receive(sample) }
         }
+        reader.touchFrame = { [weak self] frame in
+            guard let self else { return }
+            if self.enabled && self.fingerTouchEnabled { self.output.receiveTouch(frame) }
+        }
+        rootTouchHelper.onStatusChanged = { [weak self] state in
+            guard let self else { return }
+            self.testRecord.append("Root 手指触控：\(state.summary)")
+            if state == .deployedNeedsReenterDPIn {
+                self.statusLabel.stringValue = state.summary
+            }
+            self.tabs?.model.sync()
+        }
         output.longPressDiagnostic = { [weak self] message in self?.testRecord.append(message) }
         output.didPost = { [weak self] in self?.reader.measurement?.recordPost(at: ProcessInfo.processInfo.systemUptime) }
         applyMonitoring()
@@ -109,7 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         startupCoordinator.initialize(current: CurrentReleaseIdentity.snapshot(), systemSource: startupSource)
         // Do not implicitly open a protected input device before the startup permission decision.
         readerStartupDeferred = !inputAllowed
-        if !readerStartupDeferred { reader.start() }
+        if !readerStartupDeferred {
+            reader.start()
+            rootTouchHelper.checkAndDeployIfNeeded(alreadyHasTouchHID: reader.touchSupported, inDPIn: reader.readyForControl)
+        }
         if startupCoordinator.presentation.shouldSelectPermissions(permissionsReady: permissionsReady) {
             tabs.select(.permissions)
         }
@@ -186,7 +203,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         appItem.submenu = appMenu; NSApp.mainMenu = main
     }
     func menuWillOpen(_ menu: NSMenu) {
-        menuState.title = "笔接口：\(reader.deviceCount > 0 ? "已连接" : "未连接") · \(enabled ? "控制中" : "已暂停")"
+        let modeHint = reader.deviceCount > 0 ? (reader.touchSupported ? "已连接（笔+手指）" : "已连接") : "未连接"
+        menuState.title = "笔接口：\(modeHint) · \(enabled ? "控制中" : "已暂停")"
         menuUpdateNotice.title = updateChecker.availableRelease.map { "发现更新：" + $0.tag_name } ?? ""
         menuUpdateNotice.isHidden = updateChecker.availableRelease == nil
         menuControl.title = enabled ? "暂停鼠标控制" : (automaticControl.requested ? "取消软件控制" : "启用鼠标控制")
@@ -317,6 +335,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         tabletToggle.state = active ? .on : .off
         menuTablet.state = active ? .on : .off
         testRecord.append("压力与倾斜输出：\(active ? "开启" : "关闭")；已结束当前笔画，控制状态保持不变。")
+    }
+    func setFingerTouchEnabled(_ active: Bool) {
+        fingerTouchEnabled = active
+        UserDefaults.standard.set(active, forKey: "fingerTouchEnabled")
+        if !active { output.cancelTouch() }
+        testRecord.append("手指输入：\(active ? "开启" : "关闭")")
+    }
+    func setFingerTouchAutoInject(_ active: Bool) {
+        rootTouchHelper.autoInjectEnabled = active
+        testRecord.append("Root 自动注入：\(active ? "开启" : "关闭")")
+        if active {
+            rootTouchHelper.checkAndDeployIfNeeded(alreadyHasTouchHID: reader.touchSupported, inDPIn: reader.readyForControl)
+        }
+    }
+    func checkOrDeployRootTouch(forceDeploy: Bool = false) {
+        rootTouchHelper.checkAndDeployIfNeeded(alreadyHasTouchHID: reader.touchSupported, inDPIn: reader.readyForControl, forceDeploy: forceDeploy)
     }
     @objc func startPenCapture() {
         guard monitoring, !captureActive, reader.deviceCount == 1 else { return }
@@ -507,7 +541,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         enabled = true
         enableButton.title = "暂停鼠标控制"
         statusItem.button?.title = "HID"
-        statusLabel.stringValue = "笔接口由 MiPad2Mac 使用；切换为原生处理后交还 macOS。"
+        statusLabel.stringValue = reader.touchSupported
+            ? "笔与手指触控接口由 MiPad2Mac 使用；切换为原生处理后交还 macOS。"
+            : "笔接口由 MiPad2Mac 使用；切换为原生处理后交还 macOS。"
         if automaticNotificationPending {
             automaticNotificationPending = false
             statusLabel.stringValue = "平板触控笔已由 MiPad2Mac 控制，使用当前选择的目标屏幕。"
@@ -561,6 +597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             automaticNotificationPending = true
         }
         attemptAutoStart()
+        rootTouchHelper.checkAndDeployIfNeeded(alreadyHasTouchHID: reader.touchSupported, inDPIn: reader.readyForControl)
         tabs?.model.sync()
     }
     func penCandidatesChanged() {
@@ -647,6 +684,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         latestSample = nil; sampleLabel.stringValue = "尚未收到坐标"
         automaticControl.request()
         reader.start()
+        rootTouchHelper.checkAndDeployIfNeeded(alreadyHasTouchHID: reader.touchSupported, inDPIn: reader.readyForControl)
     }
     @objc func showWindow() {
         refreshPermissions()

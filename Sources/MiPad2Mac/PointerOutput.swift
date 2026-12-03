@@ -19,6 +19,7 @@ final class PointerOutput {
     let applicationProfiles: PenApplicationPreferences
     let clickPreferences: ClickPreferences
     let buttonPreferences: ButtonTargetTolerancePreferences
+    let touchPreferences: TouchPreferences
     private let buttonResolver = ButtonTargetResolver()
     private var buttonTarget: ButtonTargetResolver.Target?
     private struct ButtonIdentity {
@@ -118,6 +119,21 @@ final class PointerOutput {
         addApplicationProfile(bundleID: id, name: profileName)
     }
     private var longPressTimer: Timer?
+    private var touchEngine = TouchGestureEngine()
+    private var touchPalmGuard = TouchPalmGuard()
+    private var touchLiftStabilizer = TouchLiftStabilizer()
+    private var touchMomentum = TouchScrollMomentum()
+    private var touchMomentumTimer: Timer?
+    private var touchLongPressTimer: Timer?
+    private var postedTouchScrollAnchor: CGPoint?
+    private var postingTouchEvent = false
+    private var activeSingleFingerID: UInt8?
+    private var lastSingleFingerNorm: (x: Double, y: Double)?
+    private var multiFingerTouchActive = false
+    private var touchBrakeTapSuppressed = false
+    private var touchBrakeOrigin: (id: UInt8, x: Double, y: Double, point: CGPoint)?
+    private var fingerRangeSelecting = false
+    private var lastTwoFingerAnchor: CGPoint?
     private var applicationObserver: NSObjectProtocol?
     private var compatibilityContact = false
     private var candidateTarget: pid_t?
@@ -147,6 +163,7 @@ final class PointerOutput {
         applicationProfiles = PenApplicationPreferences(defaults: defaults)
         clickPreferences = ClickPreferences(defaults: defaults)
         buttonPreferences = ButtonTargetTolerancePreferences(defaults: defaults)
+        touchPreferences = TouchPreferences(defaults: defaults)
         guard observeApplications else { return }
         if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier != Bundle.main.bundleIdentifier {
             lastExternalApplication = app
@@ -170,7 +187,7 @@ final class PointerOutput {
         }
     }
     deinit {
-        longPressTimer?.invalidate(); momentumTimer?.invalidate()
+        longPressTimer?.invalidate(); touchLongPressTimer?.invalidate(); touchMomentumTimer?.invalidate(); momentumTimer?.invalidate()
         if let applicationObserver { NSWorkspace.shared.notificationCenter.removeObserver(applicationObserver) }
     }
     // AX hit testing identifies the application under the pen, including inactive windows.
@@ -329,6 +346,16 @@ final class PointerOutput {
             guard let self else { return }
             self.longPressTimer = nil
             guard self.gesture.hasScheduledClick else { return }
+            if self.activeSingleFingerID != nil && self.touchPreferences.longPressAction == .rangeSelect {
+                _ = self.gesture.cancelNavigation()
+                self.fingerRangeSelecting = true
+                self.buttonTarget = nil; self.contactButtonIdentity = nil
+                self.postingTouchEvent = true
+                defer { self.postingTouchEvent = false }
+                self.emit([PointerEvent(action: .down, point: self.pressLocation)])
+                self.longPressDiagnostic("单指长按进入范围选中／拖选")
+                return
+            }
             guard let candidateTarget = self.candidateTarget,
                   (self.fallbackContact
                     ? self.validFallbackWindow(at: self.pressLocation)
@@ -378,10 +405,14 @@ final class PointerOutput {
     var dragCount = 0
     var lastWarpError: CGError = .success
     let source = CGEventSource(stateID: .privateState)
-    func receive(_ sample: Sample) {
+    func receive(_ sample: Sample, isFinger: Bool = false) {
         let now = ProcessInfo.processInfo.systemUptime
         currentSample = sample
         let contact = sample.touching && sample.inRange && !sample.eraser
+        if !isFinger && (contact || sample.inRange) {
+            touchPalmGuard.recordPenActivity(now: now)
+            if multiFingerTouchActive || activeSingleFingerID != nil || touchMomentum.isCoasting { cancelTouch() }
+        }
         if contact && momentum.isCoasting { stopMomentum() }
         if gesture.isIdle && contact && sample.positionValid {
             stopMomentum()
@@ -470,7 +501,8 @@ final class PointerOutput {
                 }.joined(separator: " → ") ?? "无区域信息"
                 longPressDiagnostic("浏览区域判定：\(targetApp?.bundleIdentifier ?? "未知")；\(path)；\(hit?.endReason ?? "目标查询失败")；区域\(String(describing: hit?.region)) → \(contactMode.title)")
             }
-            deferredContact = longPress.enabled && appMode != .drawing && matchingHit?.region != .chrome && (!unknown || fallbackContact) && (targetApp != nil || fallbackContact) && !multiTapSelection
+            let allowLongPress = longPress.enabled || (isFinger && touchPreferences.longPressAction == .rangeSelect)
+            deferredContact = allowLongPress && appMode != .drawing && matchingHit?.region != .chrome && (!unknown || fallbackContact) && (targetApp != nil || fallbackContact) && !multiTapSelection
             if buttonTarget?.windowButtonAttribute != nil { deferredContact = false }
             if multiTapSelection { longPressDiagnostic("连续点按：本次接触保持文字选择，不滚动、不触发长按右键") }
             compatibilityContact = deferredContact && longPress.compatibilityEnabled
@@ -486,7 +518,7 @@ final class PointerOutput {
             contactMode = applicationProfiles.mode(for: id) == .browse ? .browse : .pointer
         }
         if contactMode == .browse && inProximity { sendProximity(false, at: lastPoint) }
-        if tabletEnabled && contactMode == .pointer && sample.inRange && sample.positionValid && !sample.eraser && !inProximity {
+        if !isFinger && tabletEnabled && contactMode == .pointer && sample.inRange && sample.positionValid && !sample.eraser && !inProximity {
             sendProximity(true, at: mapping.point(x: sample.x, y: sample.y))
         }
         if contact { contactSample = sample }
@@ -494,7 +526,7 @@ final class PointerOutput {
         if !contact && gesture.isPending { currentSample = contactSample }
         let wasPending = gesture.isPending
         let result = gesture.consumeNavigation(sample, mapping: mapping, now: now,
-                                     enabled: deferredContact, delay: longPress.delay, drawing: tabletEnabled,
+                                     enabled: deferredContact, delay: longPress.delay, drawing: !isFinger && tabletEnabled,
                                      jitterFilter: longPress.jitterFilter, navigation: contactMode,
                                      deferButtonTap: buttonTarget != nil)
         var events = result.pointer
@@ -541,11 +573,417 @@ final class PointerOutput {
         if gesture.hasScheduledClick { scheduleLongPress() }
         else { longPressTimer?.invalidate(); longPressTimer = nil }
         if !contact { contactSample = nil; fallbackContact = false; fallbackWindow = nil; buttonTarget = nil; contactButtonIdentity = nil }
-        if tabletEnabled && (!sample.inRange || !sample.positionValid || sample.eraser) && inProximity {
+        if !isFinger && tabletEnabled && (!sample.inRange || !sample.positionValid || sample.eraser) && inProximity {
             sendProximity(false, at: lastPoint)
         }
     }
+    func receiveTouch(_ frame: TouchFrame) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let active = touchPalmGuard.filter(frame.contacts, now: now, enabled: touchPreferences.palmRejectionEnabled)
+
+        // All fingers lifted (or suppressed by pen cooldown).
+        if active.isEmpty {
+            if touchBrakeTapSuppressed {
+                touchBrakeTapSuppressed = false
+                touchBrakeOrigin = nil
+                return
+            }
+            if multiFingerTouchActive {
+                let result = touchEngine.consume(TouchFrame(contacts: [], reportedCount: 0), mapping: mapping, now: now, longPressEnabled: longPress.enabled)
+                applyTouchResult(result, now: now)
+                if result.scroll.contains(where: { $0.phase == .ended }) {
+                    beginTouchMomentum(now: now)
+                }
+                multiFingerTouchActive = false
+            } else if activeSingleFingerID != nil {
+                let liftCoord = touchLiftStabilizer.stabilizedLift(now: now) ?? lastSingleFingerNorm
+                activeSingleFingerID = nil
+                lastSingleFingerNorm = nil
+                touchLiftStabilizer.reset()
+                if fingerRangeSelecting {
+                    fingerRangeSelecting = false
+                    let endPoint = liftCoord.map { mapping.point(x: $0.x, y: $0.y) } ?? lastPoint
+                    postingTouchEvent = true
+                    defer { postingTouchEvent = false }
+                    emit([PointerEvent(action: .up, point: endPoint)])
+                } else if let last = liftCoord {
+                    let liftSample = Sample(x: last.x, y: last.y, touching: false, inRange: true,
+                                            pressure: 0, tiltX: 0, tiltY: 0, positionValid: true)
+                    postingTouchEvent = true
+                    defer { postingTouchEvent = false }
+                    receive(liftSample, isFinger: true)
+                }
+            }
+            return
+        }
+
+        // Two or more fingers -> dedicated multi-finger engine (2-finger scroll + inertia, pinch-to-zoom, 2-finger right-click, 3-finger gestures).
+        if active.count >= 2 || multiFingerTouchActive {
+            touchBrakeTapSuppressed = false
+            touchBrakeOrigin = nil
+            if activeSingleFingerID != nil {
+                activeSingleFingerID = nil
+                lastSingleFingerNorm = nil
+                touchLiftStabilizer.reset()
+                releaseSingleFingerNavigation()
+            }
+            multiFingerTouchActive = true
+            if momentum.isCoasting { stopMomentum() }
+            if touchMomentum.isCoasting { stopTouchMomentum() }
+            touchEngine.longPressDelay = longPress.delay
+            touchEngine.naturalScrolling = touchPreferences.naturalScrolling
+            touchEngine.twoFingerZoomEnabled = touchPreferences.twoFingerZoomEnabled
+            touchEngine.threeFingerMode = touchPreferences.threeFingerMode
+            touchEngine.fourFingerPinchEnabled = touchPreferences.fourFingerPinchEnabled
+            if active.count >= 2 {
+                var sx = 0.0, sy = 0.0
+                for c in active {
+                    let p = mapping.point(x: c.x, y: c.y)
+                    sx += p.x; sy += p.y
+                }
+                lastTwoFingerAnchor = CGPoint(x: sx / Double(active.count), y: sy / Double(active.count))
+            }
+
+            let filteredFrame = TouchFrame(contacts: active, reportedCount: active.count)
+            let result = touchEngine.consume(filteredFrame, mapping: mapping, now: now, longPressEnabled: longPress.enabled)
+            if let begin = result.scroll.first(where: { $0.phase == .began }) {
+                touchMomentum.start(anchor: begin.anchor, point: touchEngine.activeTwoFingerMidpoint ?? begin.anchor, now: now)
+            } else if touchEngine.isTwoFingerScrolling, let mid = touchEngine.activeTwoFingerMidpoint {
+                touchMomentum.record(point: mid, now: now, naturalScrolling: touchPreferences.naturalScrolling)
+            }
+            applyTouchResult(result, now: now)
+            if result.scroll.contains(where: { $0.phase == .ended }) {
+                beginTouchMomentum(now: now)
+            }
+            return
+        }
+
+        // One-touch brake: touching while coasting stops inertia immediately.
+        // Lifting without moving swallows the stray tap; moving >= 4pt seamlessly starts a new scroll just like iOS!
+        let contact = active[0]
+        if activeSingleFingerID == nil && !touchBrakeTapSuppressed && (momentum.isCoasting || touchMomentum.isCoasting) {
+            stopMomentum()
+            stopTouchMomentum()
+            touchBrakeTapSuppressed = true
+            let pt = mapping.point(x: contact.x, y: contact.y)
+            touchBrakeOrigin = (contact.id, contact.x, contact.y, pt)
+            return
+        }
+        if touchBrakeTapSuppressed {
+            if let origin = touchBrakeOrigin, origin.id == contact.id {
+                let pt = mapping.point(x: contact.x, y: contact.y)
+                if hypot(pt.x - origin.point.x, pt.y - origin.point.y) >= 4.0 {
+                    touchBrakeTapSuppressed = false
+                    touchBrakeOrigin = nil
+                    // Seed the browse gesture from the brake touch-down point so scrolling starts immediately with zero jump.
+                    activeSingleFingerID = origin.id
+                    lastSingleFingerNorm = (origin.x, origin.y)
+                    touchLiftStabilizer.reset()
+                    touchLiftStabilizer.record(x: origin.x, y: origin.y, now: now)
+                    let seedSample = Sample(x: origin.x, y: origin.y, touching: true, inRange: true,
+                                            pressure: 0, tiltX: 0, tiltY: 0, positionValid: true)
+                    postingTouchEvent = true
+                    receive(seedSample, isFinger: true)
+                    postingTouchEvent = false
+                } else {
+                    return
+                }
+            } else {
+                return
+            }
+        }
+
+        // Single finger -> range-selecting drag OR full Browse/Pointer/Fuzzy-Button/Inertia engine.
+        if fingerRangeSelecting {
+            if let existingID = activeSingleFingerID, existingID == contact.id {
+                lastSingleFingerNorm = (contact.x, contact.y)
+                touchLiftStabilizer.record(x: contact.x, y: contact.y, now: now)
+                let dragPoint = mapping.point(x: contact.x, y: contact.y)
+                postingTouchEvent = true
+                defer { postingTouchEvent = false }
+                emit([PointerEvent(action: .drag, point: dragPoint)])
+                return
+            } else {
+                fingerRangeSelecting = false
+                postingTouchEvent = true
+                emit([PointerEvent(action: .up, point: lastPoint)])
+                postingTouchEvent = false
+                touchLiftStabilizer.reset()
+            }
+        }
+        if let existingID = activeSingleFingerID, existingID != contact.id,
+           let last = touchLiftStabilizer.stabilizedLift(now: now) ?? lastSingleFingerNorm {
+            let liftSample = Sample(x: last.x, y: last.y, touching: false, inRange: true,
+                                    pressure: 0, tiltX: 0, tiltY: 0, positionValid: true)
+            postingTouchEvent = true
+            receive(liftSample, isFinger: true)
+            postingTouchEvent = false
+            touchLiftStabilizer.reset()
+        }
+        activeSingleFingerID = contact.id
+        lastSingleFingerNorm = (contact.x, contact.y)
+        touchLiftStabilizer.record(x: contact.x, y: contact.y, now: now)
+        let fingerSample = Sample(x: contact.x, y: contact.y, touching: true, inRange: true,
+                                  pressure: 0, tiltX: 0, tiltY: 0, positionValid: true)
+        postingTouchEvent = true
+        defer { postingTouchEvent = false }
+        receive(fingerSample, isFinger: true)
+    }
+
+    private func releaseSingleFingerNavigation() {
+        longPressTimer?.invalidate(); longPressTimer = nil
+        fingerRangeSelecting = false
+        let cancelled = gesture.cancelNavigation()
+        postingTouchEvent = true
+        defer { postingTouchEvent = false }
+        emit(cancelled.pointer); emitScroll(cancelled.scroll)
+        if let anchor = postedScrollAnchor { _ = sendScroll(PenScrollEvent(anchor: anchor, phase: .cancelled)) }
+        if postedLeft { _ = send(.up, at: lastPoint) }
+        if postedRight { _ = send(.rightUp, at: lastPoint) }
+        contactSample = nil; buttonTarget = nil; contactButtonIdentity = nil
+        fallbackContact = false; fallbackWindow = nil; scrollWindow = nil
+    }
+
+    func cancelTouch() {
+        touchLongPressTimer?.invalidate(); touchLongPressTimer = nil
+        stopTouchMomentum()
+        let cancelled = touchEngine.cancel()
+        applyTouchResult(cancelled, now: ProcessInfo.processInfo.systemUptime)
+        if let anchor = postedTouchScrollAnchor {
+            _ = sendTouchScroll(PenScrollEvent(anchor: anchor, phase: .cancelled))
+        }
+        if activeSingleFingerID != nil {
+            activeSingleFingerID = nil
+            lastSingleFingerNorm = nil
+            touchLiftStabilizer.reset()
+            releaseSingleFingerNavigation()
+        }
+        multiFingerTouchActive = false
+        touchBrakeTapSuppressed = false
+        touchBrakeOrigin = nil
+        lastTwoFingerAnchor = nil
+        touchPalmGuard.reset()
+    }
+
+    private func applyTouchResult(_ result: TouchGestureResult, now: Double) {
+        if let fireAt = result.scheduleLongPressAt {
+            let interval = max(0.01, fireAt - now)
+            if touchLongPressTimer == nil {
+                let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
+                    guard let self else { return }
+                    self.touchLongPressTimer = nil
+                    let fired = self.touchEngine.fireLongPress(now: ProcessInfo.processInfo.systemUptime)
+                    self.applyTouchResult(fired, now: ProcessInfo.processInfo.systemUptime)
+                }
+                touchLongPressTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        } else {
+            touchLongPressTimer?.invalidate(); touchLongPressTimer = nil
+        }
+
+        for event in result.scroll {
+            clicks.reset()
+            _ = sendTouchScroll(event)
+        }
+
+        for action in result.actions {
+            clicks.reset()
+            performTouchAction(action)
+        }
+
+        if !result.pointer.isEmpty {
+            postingTouchEvent = true
+            defer { postingTouchEvent = false }
+            emit(result.pointer)
+        }
+    }
+
+    private func beginTouchMomentum(now: Double) {
+        guard touchMomentum.lift(now: now, enabled: momentumEnabled) else {
+            _ = touchMomentum.cancel()
+            return
+        }
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if let event = self.touchMomentum.tick(now: ProcessInfo.processInfo.systemUptime) {
+                if !self.sendMomentum(event) { self.stopTouchMomentum(notifyTarget: false); return }
+            }
+            if !self.touchMomentum.isCoasting {
+                self.touchMomentumTimer?.invalidate()
+                self.touchMomentumTimer = nil
+            }
+        }
+        touchMomentumTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func stopTouchMomentum(notifyTarget: Bool = true) {
+        touchMomentumTimer?.invalidate(); touchMomentumTimer = nil
+        if let end = touchMomentum.cancel(), notifyTarget {
+            _ = sendMomentum(end)
+        }
+    }
+
+    private func performTouchAction(_ action: TouchAction) {
+        longPressDiagnostic("手指手势触发：\(action)")
+        switch action {
+        case .zoomIn:
+            focusTabletWindow(activateWindow: true) { [weak self] in
+                self?.postKeyShortcut(keyCode: 24, flags: .maskCommand) // Cmd + =
+            }
+        case .zoomOut:
+            focusTabletWindow(activateWindow: true) { [weak self] in
+                self?.postKeyShortcut(keyCode: 27, flags: .maskCommand) // Cmd + -
+            }
+        case .missionControl:
+            focusTabletWindow(activateWindow: false) { [weak self] in
+                let url = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
+                if FileManager.default.fileExists(atPath: url.path) {
+                    NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+                } else {
+                    self?.postKeyShortcut(keyCode: 126, flags: [.maskControl, .maskSecondaryFn])
+                }
+            }
+        case .appExpose:
+            focusTabletWindow(activateWindow: true) { [weak self] in
+                self?.postKeyShortcut(keyCode: 125, flags: [.maskControl, .maskNumericPad, .maskSecondaryFn]) // Ctrl + Down
+            }
+        case .spaceLeft:
+            focusTabletWindow(activateWindow: true) { [weak self] in
+                self?.postKeyShortcut(keyCode: 123, flags: [.maskControl, .maskNumericPad, .maskSecondaryFn]) // Ctrl + Left
+            }
+        case .spaceRight:
+            focusTabletWindow(activateWindow: true) { [weak self] in
+                self?.postKeyShortcut(keyCode: 124, flags: [.maskControl, .maskNumericPad, .maskSecondaryFn]) // Ctrl + Right
+            }
+        case .fourFingerPinchIn:
+            focusTabletWindow(activateWindow: false) {
+                // Prefer running LaunchOS if installed and active; otherwise fall back to macOS Apps/Launchpad.
+                if let launchOS = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "app.remixdesign.LaunchOS" }),
+                   let url = launchOS.bundleURL {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    NSWorkspace.shared.openApplication(at: url, configuration: config)
+                    return
+                }
+                for path in ["/System/Applications/Apps.app", "/System/Applications/Launchpad.app"] {
+                    if FileManager.default.fileExists(atPath: path) {
+                        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: NSWorkspace.OpenConfiguration())
+                        return
+                    }
+                }
+            }
+        case .fourFingerSpreadOut:
+            focusTabletWindow(activateWindow: false) { [weak self] in
+                self?.postKeyShortcut(keyCode: 103, flags: []) // F11 Show Desktop
+            }
+        }
+    }
+
+    private func focusTabletWindow(activateWindow: Bool, completion: @escaping () -> Void) {
+        guard let anchor = lastTwoFingerAnchor else {
+            completion()
+            return
+        }
+        _ = CGWarpMouseCursorPosition(anchor)
+        guard activateWindow else {
+            completion()
+            return
+        }
+        var switchedFocus = false
+        if let topWindow = window(at: anchor), topWindow.layer == 0 {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier != topWindow.app.processIdentifier {
+                topWindow.app.activate(options: [])
+                switchedFocus = true
+            }
+            if let hit = target(at: anchor, deadline: ProcessInfo.processInfo.systemUptime + 0.05),
+               let axWindow = hit.windowElement {
+                var isMain: CFTypeRef?
+                let alreadyMain = AXUIElementCopyAttributeValue(axWindow, kAXMainAttribute as CFString, &isMain) == .success
+                    && (isMain as? Bool) == true
+                if !alreadyMain {
+                    AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
+                    AXUIElementSetAttributeValue(axWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    switchedFocus = true
+                }
+            }
+        }
+        if switchedFocus {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                completion()
+            }
+        } else {
+            completion()
+        }
+    }
+
+    private func postKeyShortcut(keyCode: CGKeyCode, flags: CGEventFlags) {
+        let isSystemControlArrow = flags.contains(.maskControl) && (123...126).contains(keyCode)
+        let shortcutSource: CGEventSource? = isSystemControlArrow ? nil : (CGEventSource(stateID: .combinedSessionState) ?? source)
+        guard let down = CGEvent(keyboardEventSource: shortcutSource, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: shortcutSource, virtualKey: keyCode, keyDown: false) else { return }
+        if flags.contains(.maskControl), let modDown = CGEvent(keyboardEventSource: shortcutSource, virtualKey: 59, keyDown: true) {
+            modDown.type = .flagsChanged
+            modDown.flags = .maskControl
+            modDown.setIntegerValueField(.eventSourceUserData, value: bridgeEventTag)
+            modDown.post(tap: .cghidEventTap)
+        }
+        down.flags = flags
+        up.flags = flags
+        down.setIntegerValueField(.eventSourceUserData, value: bridgeEventTag)
+        up.setIntegerValueField(.eventSourceUserData, value: bridgeEventTag)
+        down.post(tap: .cghidEventTap)
+        if isSystemControlArrow {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) {
+                up.post(tap: .cghidEventTap)
+                if let modUp = CGEvent(keyboardEventSource: nil, virtualKey: 59, keyDown: false) {
+                    modUp.type = .flagsChanged
+                    modUp.flags = []
+                    modUp.setIntegerValueField(.eventSourceUserData, value: bridgeEventTag)
+                    modUp.post(tap: .cghidEventTap)
+                }
+            }
+        } else {
+            up.post(tap: .cghidEventTap)
+            if flags.contains(.maskControl), let modUp = CGEvent(keyboardEventSource: shortcutSource, virtualKey: 59, keyDown: false) {
+                modUp.type = .flagsChanged
+                modUp.flags = []
+                modUp.setIntegerValueField(.eventSourceUserData, value: bridgeEventTag)
+                modUp.post(tap: .cghidEventTap)
+            }
+        }
+        didPost()
+    }
+
+    @discardableResult private func sendTouchScroll(_ planned: PenScrollEvent) -> Bool {
+        if planned.phase == .began {
+            _ = CGWarpMouseCursorPosition(planned.anchor)
+        }
+        guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                                  wheel1: planned.vertical, wheel2: planned.horizontal, wheel3: 0) else { return false }
+        event.location = planned.anchor
+        let ending = planned.phase == .ended || planned.phase == .cancelled
+        event.setIntegerValueField(.eventSourceUserData, value: bridgeEventTag)
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        let phase: CGScrollPhase
+        switch planned.phase {
+        case .began: phase = .began
+        case .changed: phase = .changed
+        case .ended: phase = .ended
+        case .cancelled: phase = .cancelled
+        }
+        event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+        event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+        event.post(tap: .cghidEventTap); didPost()
+        postedTouchScrollAnchor = ending ? nil : planned.anchor
+        scrollEventCount += 1
+        if planned.phase == .began { scrollGestureCount += 1 }
+        return true
+    }
+
     func release() {
+        cancelTouch()
         stopMomentum()
         longPressTimer?.invalidate(); longPressTimer = nil
         let cancelled = gesture.cancelNavigation()
@@ -700,7 +1138,7 @@ final class PointerOutput {
         guard lastWarpError == .success || action == .up || action == .rightUp else { return false }
         event.setIntegerValueField(.eventSourceUserData, value: bridgeEventTag)
         if action != .move { event.setIntegerValueField(.mouseEventClickState, value: right ? 1 : clickCount) }
-        if tabletEnabled && contactMode == .pointer && !right {
+        if tabletEnabled && !postingTouchEvent && contactMode == .pointer && !right {
             event.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
             event.setIntegerValueField(.tabletEventDeviceID, value: tabletID)
             let contact = action == .down || action == .drag

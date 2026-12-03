@@ -5,8 +5,18 @@ import CoreGraphics
 /// Unknown layouts fail closed; no guessed offsets are used for another firmware.
 public enum XiaomiDigitizer {
     public static let descriptorHex = "050d0902a10185030920a102094215002501750195018102094481020945810209328102750481030501550e65110930150026ff7f3500466009751095018102093126ff7f466009810255006500050d0930150026ff1f75108102093d15c4253c75088102093e8102c0c0"
+    private static let fingerCollectionHex = "0922a10209421500250175019501810209328102750681030951150025097508950181020501550e65110930150026ff7f3500466009751095018102093126ff7f466009810255006500050dc0"
+    /// Exact 914-byte Touch Screen (Report ID 1, 10 fingers) + Pen (Report ID 3) descriptor read from Xiaomi 18d1:2d05.
+    public static let comboDescriptorHex = "050d0904a1018501"
+        + String(repeating: fingerCollectionHex, count: 10)
+        + "050d09541500250a750895018102850209551500250a75089501b102c0"
+        + descriptorHex
     public static func supports(_ descriptor: Data) -> Bool {
-        descriptor.map { String(format: "%02x", $0) }.joined() == descriptorHex
+        let hex = descriptor.map { String(format: "%02x", $0) }.joined()
+        return hex == descriptorHex || hex == comboDescriptorHex
+    }
+    public static func supportsTouch(_ descriptor: Data) -> Bool {
+        descriptor.map { String(format: "%02x", $0) }.joined() == comboDescriptorHex
     }
 
     /// IOKit numbered input reports include their report ID as the first byte.

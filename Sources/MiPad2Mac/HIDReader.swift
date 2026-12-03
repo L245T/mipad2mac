@@ -7,6 +7,7 @@ final class HIDReader {
     private var devices: [DeviceContext] = []
     var status: (String) -> Void = { print($0) }
     var sample: (Sample) -> Void = { _ in }
+    var touchFrame: (TouchFrame) -> Void = { _ in }
     var disconnected: () -> Void = {}
     var devicesChanged: () -> Void = {}
     var candidatesChanged: () -> Void = {}
@@ -51,6 +52,7 @@ final class HIDReader {
     var penCapture: PenCapture?
     var reports = 0
     var decoded = 0
+    var touchReports = 0
     private var lastBytes: [UInt8] = []
     private var lastReportID: UInt32 = 0
     var resetReports = 0
@@ -60,32 +62,36 @@ final class HIDReader {
     }
     var deviceCount: Int { devices.count }
     var readyForControl: Bool { devices.count == 1 && devices[0].supported }
+    var touchSupported: Bool { devices.count == 1 && devices[0].touchSupported }
     var running = false
 
     final class DeviceContext {
         let device: IOHIDDevice
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 4096)
         let supported: Bool
+        let touchSupported: Bool
         var exclusive = false
         unowned let reader: HIDReader
-        init(device: IOHIDDevice, reader: HIDReader, supported: Bool) {
-            self.device = device; self.reader = reader; self.supported = supported
+        init(device: IOHIDDevice, reader: HIDReader, supported: Bool, touchSupported: Bool) {
+            self.device = device; self.reader = reader; self.supported = supported; self.touchSupported = touchSupported
         }
         deinit { buffer.deallocate() }
     }
 
     func resetDiagnostics() {
-        reports = 0; decoded = 0; resetReports = 0; lastBytes = []; lastReportID = 0
+        reports = 0; decoded = 0; touchReports = 0; resetReports = 0; lastBytes = []; lastReportID = 0
     }
 
     func start() {
         guard !running else { return }
         manager = IOHIDManagerCreate(kCFAllocatorDefault, IOHIDManagerOptions.independentDevices.rawValue)
-        // Discovery reads pen metadata only. Unknown candidates are not opened or monitored.
+        // Discovery reads pen/touch metadata only. Unknown candidates are not opened or monitored.
         // Independent-devices mode keeps IOHIDManager from opening candidates on our behalf.
-        let match: [String: Any] = [kIOHIDPrimaryUsagePageKey: PenDeviceIdentity.usagePage,
-                                   kIOHIDPrimaryUsageKey: PenDeviceIdentity.usage]
-        IOHIDManagerSetDeviceMatching(manager, match as CFDictionary)
+        let matches: [[String: Any]] = PenDeviceIdentity.supportedUsages.map { usage in
+            [kIOHIDPrimaryUsagePageKey: PenDeviceIdentity.usagePage,
+             kIOHIDPrimaryUsageKey: usage]
+        }
+        IOHIDManagerSetDeviceMatchingMultiple(manager, matches as CFArray)
         let context = Unmanaged.passUnretained(self).toOpaque()
         IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, _, _, device in
             guard let context else { return }
@@ -154,16 +160,18 @@ final class HIDReader {
                   original.matches(verified) else { return }
         }
         let supported = XiaomiDigitizer.supports(descriptor)
+        let touchSupported = XiaomiDigitizer.supportsTouch(descriptor)
         let result = IOHIDDeviceOpen(device, 0)
         guard result == kIOReturnSuccess else {
             status(String(format: "设备打开失败 0x%08x；检查输入监控权限后重新启动", result))
             return
         }
-        let deviceContext = DeviceContext(device: device, reader: self, supported: supported)
+        let deviceContext = DeviceContext(device: device, reader: self, supported: supported, touchSupported: touchSupported)
         devices.append(deviceContext)
         registerReports(deviceContext)
         IOHIDDeviceScheduleWithRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-        status(supported ? candidate.name + String(format: "（%04x:%04x）；笔描述符匹配", candidate.vendorID, candidate.productID)
+        let layoutText = touchSupported ? "笔与手指触控描述符匹配" : "笔描述符匹配"
+        status(supported ? candidate.name + String(format: "（%04x:%04x）；\(layoutText)", candidate.vendorID, candidate.productID)
                          : "未知描述符：仅诊断，禁止输出鼠标事件")
         devicesChanged()
     }
@@ -185,6 +193,14 @@ final class HIDReader {
             if d.reader.diagnosticsEnabled {
                 d.reader.lastBytes = data
                 d.reader.lastReportID = reportID
+            }
+            if d.touchSupported && reportID == XiaomiTouch.reportID {
+                if let frame = XiaomiTouch.decode(data, reportID: reportID) {
+                    d.reader.decoded += 1
+                    d.reader.touchReports += 1
+                    d.reader.touchFrame(frame)
+                }
+                return
             }
             let decoded = d.supported ? XiaomiDigitizer.decode(data, reportID: reportID) : nil
             if d.reader.diagnosticsEnabled {
