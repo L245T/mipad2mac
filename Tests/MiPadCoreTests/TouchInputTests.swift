@@ -189,7 +189,14 @@ private func makeTouchReport(
     #expect(guardState.filter([center], now: 10.29, enabled: true).isEmpty)
     #expect(guardState.filter([center], now: 10.31, enabled: true).count == 1)
 
-    // Stationary edge-grip finger is ignored while center finger passes through.
+    // Top menu bar & bottom Dock taps are never blocked!
+    let menuBar = TouchContact(id: 2, x: 0.5, y: 0.008, touching: true, inRange: true)
+    let dock = TouchContact(id: 3, x: 0.5, y: 0.992, touching: true, inRange: true)
+    #expect(guardState.filter([menuBar], now: 10.5, enabled: true).map(\.id) == [2])
+    #expect(guardState.filter([dock], now: 10.6, enabled: true).map(\.id) == [3])
+    #expect(guardState.filter([edge], now: 10.7, enabled: true).map(\.id) == [1])
+
+    // Stationary side-bezel grip finger is ignored when another finger is active.
     let mixed = guardState.filter([center, edge], now: 11.0, enabled: true)
     #expect(mixed.map(\.id) == [0])
 

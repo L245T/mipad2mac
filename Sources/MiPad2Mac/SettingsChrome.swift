@@ -126,7 +126,9 @@ final class SettingsNavigation: NSViewController, NSTableViewDataSource, NSTable
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = NSTableCellView()
         let label = NSTextField(labelWithString: SystemSettingsController.names[row]); label.font = .systemFont(ofSize: 13)
-        let image = NSImageView(); image.image = NSImage(systemSymbolName: SettingsDestination.allCases[row].symbol, accessibilityDescription: nil)
+        let image = NSImageView()
+        image.image = NSImage(systemSymbolName: SettingsDestination.allCases[row].symbol, accessibilityDescription: nil)
+            ?? NSImage(systemSymbolName: "display", accessibilityDescription: nil)
         image.symbolConfiguration = .init(pointSize: 17, weight: .regular)
         cell.textField = label; cell.imageView = image
         for child in [label, image] { child.translatesAutoresizingMaskIntoConstraints = false; cell.addSubview(child) }
@@ -306,23 +308,30 @@ struct SettingsIntegerSlider: View {
     @Binding var value: Double
     var label = "长按防抖"
     var distanceTicks = false
+    var range: ClosedRange<Int> = 0...18
+    var customTickLabels: [Int: String]? = nil
+    var accessibilityFormatter: ((Int) -> String)? = nil
+    var onEditingChanged: (Bool) -> Void = { _ in }
     @Environment(\.isEnabled) private var isEnabled
+    private var lower: Double { Double(range.lowerBound) }
+    private var upper: Double { Double(range.upperBound) }
+    private var span: Double { max(1, upper - lower) }
     var body: some View {
         VStack(spacing: 4) {
-            Slider(value: Binding(get: { value }, set: { value = min(18, max(0, $0.rounded())) }), in: 0...18) { Text(label) }
+            Slider(value: Binding(get: { value }, set: { value = min(upper, max(lower, $0.rounded())) }), in: lower...upper, onEditingChanged: onEditingChanged) { Text(label) }
                 .accessibilityAdjustableAction { direction in
                     guard isEnabled else { return }
                     switch direction {
-                    case .increment: value = min(18, value + 1)
-                    case .decrement: value = max(0, value - 1)
+                    case .increment: value = min(upper, value + 1)
+                    case .decrement: value = max(lower, value - 1)
                     @unknown default: break
                     }
                 }
                 .onMoveCommand { direction in
                     guard isEnabled else { return }
                     switch direction {
-                    case .right, .up: value = min(18, value + 1)
-                    case .left, .down: value = max(0, value - 1)
+                    case .right, .up: value = min(upper, value + 1)
+                    case .left, .down: value = max(lower, value - 1)
                     default: break
                     }
                 }
@@ -331,13 +340,19 @@ struct SettingsIntegerSlider: View {
         .labelsHidden()
         .accessibilityLabel(label)
         .controlSize(.regular)
-        .accessibilityValue("\(Int(value))，范围0到18")
+        .accessibilityValue(accessibilityFormatter?(Int(value.rounded())) ?? "\(Int(value.rounded()))，范围\(range.lowerBound)到\(range.upperBound)")
     }
     private var tickLabels: some View {
         GeometryReader { geometry in
-            ForEach(0...18, id: \.self) { index in
+            ForEach(range, id: \.self) { index in
                 Group {
-                    if distanceTicks, [0, 6, 12, 18].contains(index) {
+                    if let customTickLabels {
+                        if let title = customTickLabels[index] {
+                            Text(title).font(.caption).fixedSize()
+                        } else {
+                            Circle().frame(width: 2, height: 2)
+                        }
+                    } else if distanceTicks, [0, 6, 12, 18].contains(index) {
                         Text(index == 0 ? "关闭" : "\(index)点").font(.caption).fixedSize()
                     } else if !distanceTicks, let landmark = LongPressJitterFilter.landmarks.first(where: { $0.tolerance == Double(index) }) {
                         Text(landmark.title).font(.caption).fixedSize()
@@ -345,9 +360,101 @@ struct SettingsIntegerSlider: View {
                         Circle().frame(width: 2, height: 2)
                     }
                 }.foregroundStyle(.secondary)
-                    .position(x: 10 + (geometry.size.width - 20) * Double(index) / 18,
+                    .position(x: 10 + (geometry.size.width - 20) * Double(index - range.lowerBound) / span,
                               y: 8)
             }
         }.allowsHitTesting(false).accessibilityHidden(true)
     }
+}
+
+/// Smooth continuous slider reusing the same native track style with landmark-only labels (min / default / max).
+struct SettingsContinuousSlider: View {
+    @Binding var value: Double
+    var label: String
+    var range: ClosedRange<Double>
+    var defaultValue: Double
+    var minLabel: String
+    var defaultLabel: String
+    var maxLabel: String
+    var keyboardStep: Double = 0.02
+    var accessibilityFormatter: ((Double) -> String)? = nil
+    var onEditingChanged: (Bool) -> Void = { _ in }
+    @Environment(\.isEnabled) private var isEnabled
+
+    private var span: Double { max(0.0001, range.upperBound - range.lowerBound) }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Slider(
+                value: Binding(
+                    get: { min(range.upperBound, max(range.lowerBound, value)) },
+                    set: { value = min(range.upperBound, max(range.lowerBound, $0)) }
+                ),
+                in: range,
+                onEditingChanged: onEditingChanged
+            ) { Text(label) }
+                .accessibilityAdjustableAction { direction in
+                    guard isEnabled else { return }
+                    switch direction {
+                    case .increment: value = min(range.upperBound, value + keyboardStep)
+                    case .decrement: value = max(range.lowerBound, value - keyboardStep)
+                    @unknown default: break
+                    }
+                }
+                .onMoveCommand { direction in
+                    guard isEnabled else { return }
+                    switch direction {
+                    case .right, .up: value = min(range.upperBound, value + keyboardStep)
+                    case .left, .down: value = max(range.lowerBound, value - keyboardStep)
+                    default: break
+                    }
+                }
+            GeometryReader { geometry in
+                let usable = max(0, geometry.size.width - 20)
+                let defaultFrac = (defaultValue - range.lowerBound) / span
+                ZStack {
+                    Text(minLabel).font(.caption).fixedSize()
+                        .position(x: 10, y: 8)
+                    Text(defaultLabel).font(.caption).fixedSize()
+                        .position(x: 10 + usable * defaultFrac, y: 8)
+                    Text(maxLabel).font(.caption).fixedSize()
+                        .position(x: 10 + usable, y: 8)
+                }
+                .foregroundStyle(.secondary)
+            }
+            .frame(height: 16)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .labelsHidden()
+        .accessibilityLabel(label)
+        .controlSize(.regular)
+        .accessibilityValue(accessibilityFormatter?(value) ?? "\(Int((value * 100).rounded()))%")
+    }
+}
+
+/// Captures a SwiftUI view's live Cocoa screen rect & screen visibleFrame for anchored popovers/previews.
+struct ScreenRectReporter: NSViewRepresentable {
+    final class Box {
+        weak var view: ReporterView?
+        func currentAnchor() -> (rect: NSRect, screenFrame: NSRect)? {
+            guard let view, let window = view.window else { return nil }
+            let inWindow = view.convert(view.bounds, to: nil)
+            let rect = window.convertToScreen(inWindow)
+            let screenFrame = window.screen?.visibleFrame ?? window.screen?.frame ?? NSScreen.main?.visibleFrame ?? .zero
+            guard rect.width > 0, screenFrame.width > 0 else { return nil }
+            return (rect, screenFrame)
+        }
+    }
+    let box: Box
+
+    func makeNSView(context: Context) -> ReporterView {
+        let view = ReporterView()
+        box.view = view
+        return view
+    }
+    func updateNSView(_ nsView: ReporterView, context: Context) {
+        box.view = nsView
+    }
+    final class ReporterView: NSView {}
 }

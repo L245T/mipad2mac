@@ -1,74 +1,56 @@
-# 实机协议记录 · 2026-09-16
+# 设备协议记录
 
-> 当前状态：仅支持触控笔；压力与倾斜已由用户在 Photoshop 2026 确认有效。手指输入仍不支持。下文保留早期协议与诊断经过，旧版接口监控、Windows 采集脚本已移除，不作为当前操作指南；使用说明见 [README](../README.md)。
+本文记录Xiaomi Pad 9 Pro Max在DP-in模式下通过USB暴露的HID接口与报文格式，依据本机`ioreg`、`hidutil`与固件实测结果整理。
 
-来源：本机 IORegistry 中已连接 Xiaomi Pad 9 Pro Max 的 HID Report Descriptor。只保存产品通用描述符，不保存序列号、系统账户名或完整注册表。
+## USB设备身份
 
-VID `0x2717` / PID `0x2d05`。本次 USB 配置包含一个 class 6/subclass 1/protocol 1 接口、键盘/鼠标 HID、数位笔 HID（class 6 接口实际用途尚未确认）。视频连接不由本工具接管。`system_profiler` 在执行环境内未显示完整 USB/显示信息；本结论依据 `hidutil` 与 `ioreg`，不据此判定显示输出状态。
+已核实的VID/PID：`0x2717:0x2d05`（未开USB调试）与`0x18d1:0x2d05`（开启USB调试/ADB）。
 
-## 数位笔
+USB配置包含以下接口：
+- `Interface 0`：未开调试时为class 6/subclass 1/protocol 1接口；开启调试时为`ADB Interface`（class `0xFF`/subclass `0x42`/protocol `0x01`）。
+- `Interface 1`：键鼠复合HID（133字节描述符，见`Fixtures/xiaomi-2717-2d05-keyboard-mouse.hex`），Report 1为键盘、Report 2为三键相对鼠标。MiPad2Mac不接管此接口。
+- `Interface 2`：触控笔/触控屏HID（由平板端`/odm/bin/vendor.xiaomi.usb.dp-service`通过ConfigFS `hid.usb1`创建）。
 
-顶层 Usage Page `0x0d` / Usage `0x02`（Pen），子集合 Stylus `0x20`。
+## Mac分支与多指触控分支
 
-| 字节（含 Report ID） | 内容 | 来源 |
-|---|---|---|
+平板端`vendor.xiaomi.usb.dp-service`在进入DP-in时会读取`/sys/devices/platform/mca_strategy_pd_auth/adapter_svid`：
+
+- 读到Apple SVID（`0x05ac`，十进制`1452`）时进入`is_mac=1`分支，`hid.usb1`仅写入**107字节纯笔描述符**（`Fixtures/xiaomi-2717-2d05-pen.hex`），不向Mac上报手指触摸。
+- 读取不到`0x05ac`时进入`is_mac=0`（Windows/Android）分支，`hid.usb1`写入**914字节多指触控+触控笔组合描述符**（`Fixtures/xiaomi-18d1-2d05-touch-pen.hex`），同时上报10指多点触控与触控笔报文。
+
+对于已Root并开启USB调试的平板，MiPad2Mac在内存`tmpfs`中复制原版`vendor.xiaomi.usb.dp-service`，仅将路径字符串`adapter_svid`改1字节为`adapter_svi0`后`bind-mount`覆盖回去，即可在不修改`/odm`分区、不影响PD快充的前提下解锁914字节组合描述符，重启平板自动还原。
+
+## Report ID 3：触控笔（10字节）
+
+107字节纯笔描述符与914字节组合描述符中的Report ID 3格式完全一致，顶层Usage Page `0x0d`/Usage `0x02`（Pen），子集合Stylus `0x20`：
+
+| 字节（含Report ID） | 内容 | 说明 |
+| --- | --- | --- |
 | 0 | Report ID = 3 | `85 03` |
-| 1 bit 0 | Tip Switch | `09 42` |
-| 1 bit 1 | Barrel Switch | `09 44` |
-| 1 bit 2 | Eraser | `09 45` |
-| 1 bit 3 | In Range | `09 32` |
-| 1 bit 4–7 | 常量填充 | `75 04 81 03` |
-| 2–3 | X，16 位小端，0…32767 | Generic Desktop X |
-| 4–5 | Y，16 位小端，0…32767 | Generic Desktop Y |
-| 6–7 | 压感，16 位小端，0…8191 | Tip Pressure |
-| 8 | X Tilt，有符号 8 位，-60…60 | `09 3d` |
-| 9 | Y Tilt，有符号 8 位，-60…60 | `09 3e` |
+| 1 bit 0 | Tip Switch | 笔尖接触 |
+| 1 bit 1 | Barrel Switch | 笔杆按键位 |
+| 1 bit 2 | Eraser | 橡皮擦位 |
+| 1 bit 3 | In Range | 悬停/在范围内 |
+| 1 bit 4–7 | 常量填充 | 固定为0 |
+| 2–3 | X | 16位小端，0…32767 |
+| 4–5 | Y | 16位小端，0…32767 |
+| 6–7 | Tip Pressure | 16位小端，0…8191 |
+| 8 | X Tilt | 有符号8位，-60…60 |
+| 9 | Y Tilt | 有符号8位，-60…60 |
 
-当前没有 Finger 集合，没有 Contact ID / Count，也没有声明用于切换触摸模式的 Feature Report。不能由此推断其他 DP-in 模式或固件不支持触控。需要比较手指与笔在当前模式下的实际报文，再考虑 Windows 对照。
+设备在抬笔重置时会发送`03 08 00 00 ff 7f 00 00 00 00`，解析器将其标记为无效坐标并沿用最后接触位置释放，避免光标跳到左下角。
 
-## 键盘/鼠标
+## Report ID 1：多点触控（62字节，仅914字节组合描述符）
 
-另一个 HID 接口：Report 1 为键盘，Report 2 为鼠标（三按钮、16 位相对 X/Y、8 位滚轮）。v0.1.0 不打开此接口。v0.1.1 提供 15 秒限时诊断，仅订阅 Report 2 的鼠标元素，不读取键盘元素或注入鼠标事件。
+顶层Usage Page `0x0d`/Usage `0x04`（Touch Screen），包含10个Finger子集合（`0x22`）及Feature Report ID 2（`ContactCountMax = 10`）：
 
-## 运行验证
+| 字节（含Report ID） | 内容 | 说明 |
+| --- | --- | --- |
+| 0 | Report ID = 1 | `85 01` |
+| 1+6i（i=0…9） | 标志位 | bit 0为Tip Switch，bit 1为In Range，高6位为0 |
+| 2+6i | Contact ID | 0…9 |
+| 3+6i…4+6i | X | 16位小端，0…32767 |
+| 5+6i…6+6i | Y | 16位小端，0…32767 |
+| 61 | Contact Count | 当前活动触点数，0…10 |
 
-应用正常打开数位笔接口，已观察到 1,915 条报文全部解析成功。当时辅助功能和输入监控均未授权，鼠标控制关闭。示例真实报文：`03 09 8d 38 38 4f db 02 eb 1c`，对应 X=14477、Y=20280、接触且在范围内、压感=731、倾斜=(-21,28)。用户后续已确认这些数据全部来自笔，手指无反应。
-
-## 早期验证计划（历史）
-
-1. `.app` 中检查接口已打开，完成必要的系统权限。
-2. 手指按下、滑动、抬起，观察报文计数；如有笔，单独测试笔。
-3. 若只有笔有数据，检查 DP-in 触控设置，并在 Windows 查看手指工作时的 VID/PID 和描述符是否不同。
-4. 若描述符变化，保存新的匿名描述符，再新增对应解析器及独立测试。
-5. 若需 Windows 初始化，先记录其控制传输；不向设备试写猜测的 Feature Report。
-
-参考 API：
-- https://developer.apple.com/documentation/iokit/1588662-iohiddevicegetreportwithcallback
-- https://developer.apple.com/documentation/coregraphics/quartz-event-services
-- https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/touchscreen-required-hid-top-level-collections
-
-## v0.1.1 修订及验收边界
-
-用户反馈：鼠标先在其他屏幕时不跳到平板；轻点不是单击；手指无反应。应用状态曾显示辅助功能未授权/控制未启用，但用户重新测试后报告问题仍在，不能将问题仅归因于权限。
-
-修订包括：启用时独占已知笔接口；事件使用私有状态并在全局坐标显式定位；抬起沿用最后接触位置（观察到过 `03 08 00 00 ff 7f 00 00 00 00` 的无接触报文）；4 点以内抖动不变成拖动；新建 HID manager 处理重新连接；显示控制状态和已发送 down/up 数量。10 项自动测试通过。实际跨屏定位、单击及独占释放仍需最终构建的实机复测。
-
-## 后续证据与边界
-
-- 用户确认 Windows 下手指与笔均可直接控制电脑。Mac 侧仍无 Touch Screen 集合，鼠标通路 15 秒检测得到 0 次字段变化。该结果未覆盖 Windows 初始化或私有 USB 通路。
-- 旧控制权限与当前 ad-hoc 签名的 cdhash 不匹配，系统 TCC 日志明确报 code requirement mismatch；用户移除旧条目、添加当前构建后确认恢复授权。输入监控单独已授权。
-- 当前版本重开后可读取窗口。一次窗口无响应期间的 2 秒线程采样显示主线程主要在事件循环等待，没有证据证明 HID 调用死锁。未观察到 UPDD 后台进程，不能将安装痕迹当作输入冲突结论。
-- 已在 v0.1.1 窗口确认“控制已启用、已独占笔接口”，后续计数为按下 8 / 抬起 8。这证明解析和提交链路工作，不证明事件已被目标应用接收或坐标准确。
-- v0.1.2 使用事件源标签与测试窗口分别统计桥接/原生事件，补上端到端验收证据。Windows 采集脚本尚未在 Windows 运行。
-
-用户进一步确认：选择文字或操作窗口时，笔操作阻塞，触控板单击后集中执行。旧 HID 回调和统计定时器只调度在 default run-loop mode，AppKit 的文字选择/拖动跟踪期间可暂停处理，导致虚拟 mouseUp 无法及时产生。v0.1.2 改用 common modes，需以文字选择和窗口拖动复测。跨屏问题仍由用户报告存在，尚未确认具体偏移，测试页与目标/当前光标坐标用于继续定位。
-
-## v0.1.3 用户反馈与处理
-
-用户确认 v0.1.2 鼠标控制已能单击、从其他屏幕跳到平板点击点。未启用控制时仍为原生行为。启用后离笔光标消失，触控板从平板左侧接续；代码仍把重复离笔重置报文当作悬停移动，与现象相符，已针对精确报文过滤，待实测。新增应用层接收与输出速率计数，逐包十六进制格式化移到界面刷新，未验证快速轨迹改善。手指仍无输入，需要 Windows 接口对照。
-
-## 历史检查点：v0.1.12
-
-上述章节保留早期排查经过。用户随后确认单击、启用控制后的跨屏定位和离笔后触控板接续已修复；快速笔迹在 Photoshop 中正常，速率约 232.9 报文/秒。
-
-已完成一次 45.0009 秒 HID 分段采集：两个 HID 接口打开成功，静置 0、手指 0、笔 3341（Report 3）、结束静置 0，丢弃 0。未发现手指阶段的 HID 报文，不排除非 HID 通路或不同主机初始化。用户已验证 Xiaomi 手机连接平板时手指可用，且已在 Mac 测试前尝试这一连接切换；不需要重复同一流程。后续等待实体 Windows 对照。
+实测平板端转发延迟均值约0.1ms（106μs），触控笔与10指触控在同一HID接口上互不干扰。

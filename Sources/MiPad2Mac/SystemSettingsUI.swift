@@ -3,10 +3,13 @@ import SwiftUI
 import MiPadCore
 
 enum SettingsDestination: Int, CaseIterable {
-    case control, applicationModes, permissions, testing, settings, about
+    case overview, penInput, touchInput, utilities, applicationModes, permissions, testing, settings, about
     var title: String {
         switch self {
-        case .control: return "控制"
+        case .overview: return "设备与显示"
+        case .penInput: return "笔输入"
+        case .touchInput: return "手指输入"
+        case .utilities: return "实用工具"
         case .applicationModes: return "应用输入模式"
         case .permissions: return "权限检查"
         case .testing: return "测试"
@@ -16,7 +19,10 @@ enum SettingsDestination: Int, CaseIterable {
     }
     var symbol: String {
         switch self {
-        case .control: return "pencil"
+        case .overview: return "macbook.and.ipad"
+        case .penInput: return "pencil"
+        case .touchInput: return "hand.tap"
+        case .utilities: return "wrench.and.screwdriver"
         case .applicationModes: return "square.stack"
         case .permissions: return "checkmark.shield"
         case .testing: return "waveform.path"
@@ -30,8 +36,9 @@ enum SettingsDestination: Int, CaseIterable {
 final class SettingsPresentation: ObservableObject {
     unowned let app: AppDelegate
     @Published var generation = 0
-    @Published var selection = SettingsDestination.control
+    @Published var selection = SettingsDestination.overview
     @Published var contentTopInset: CGFloat = 0
+    let keyboardSliderAnchor = ScreenRectReporter.Box()
     private var signature = ""
     init(_ app: AppDelegate) { self.app = app }
     func sync() {
@@ -44,8 +51,8 @@ final class SettingsPresentation: ObservableObject {
             app.captureLabel.stringValue, app.rateTestLabel.stringValue,
             app.screenPicker.itemTitles.joined(), String(app.screenPicker.indexOfSelectedItem),
             String(app.enabled), String(app.output.tabletEnabled), String(app.output.momentumEnabled), String(app.monitoring),
-            String(app.fingerTouchEnabled), String(app.rootTouchHelper.autoInjectEnabled), app.rootTouchHelper.state.summary, String(app.reader.touchSupported),
-            String(app.output.touchPreferences.naturalScrolling), String(app.output.touchPreferences.twoFingerZoomEnabled), app.output.touchPreferences.threeFingerMode.rawValue, app.output.touchPreferences.longPressAction.rawValue, String(app.output.touchPreferences.fourFingerPinchEnabled), String(app.output.touchPreferences.palmRejectionEnabled),
+            String(app.fingerTouchEnabled), String(app.canEnableFingerTouch), String(app.rootTouchHelper.autoInjectEnabled), app.rootTouchHelper.state.summary, String(app.reader.touchSupported),
+            String(app.output.touchPreferences.naturalScrolling), String(app.output.touchPreferences.twoFingerZoomEnabled), app.output.touchPreferences.threeFingerMode.rawValue, app.output.touchPreferences.longPressAction.rawValue, String(app.output.touchPreferences.fourFingerPinchEnabled), String(app.output.touchPreferences.palmRejectionEnabled), String(app.output.touchPreferences.penCooldownMilliseconds), String(app.floatingKeyboard.enabled), String(Int((app.floatingKeyboard.scale * 100).rounded())),
             String(app.output.buttonPreferences.radius),
             app.output.defaultApplicationMode.rawValue,
             app.output.configuredProfiles.map { "\($0.bundleID):\($0.name):\($0.mode.rawValue)" }.joined(separator: "|"),
@@ -89,7 +96,7 @@ final class SystemSettingsController: NSSplitViewController {
         window.toolbar = toolbar
         (splitViewItems.last?.viewController as? SettingsContentController)?.install(in: window)
         (splitViewItems.first?.viewController as? SettingsNavigation)?.install(in: window)
-        select(.control)
+        select(.overview)
     }
     func selectTabViewItem(at index: Int) {
         guard let destination = SettingsDestination(rawValue: index) else { return }
@@ -125,7 +132,10 @@ struct SettingsDetail: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 switch model.selection {
-                case .control: control
+                case .overview: overview
+                case .penInput: penInput
+                case .touchInput: touchInput
+                case .utilities: utilities
                 case .applicationModes: AppPenModesPage(model: model)
                 case .permissions: permissions
                 case .testing: testing
@@ -152,11 +162,11 @@ struct SettingsDetail: View {
     private func status(_ text: String, good: Bool) -> some View {
         Text(text).foregroundStyle(good ? Color.green : Color.red).font(.callout)
     }
-    private var control: some View {
+    private var overview: some View {
         Group {
             SettingsSection {
                 SettingsPicker("处理方式", selection: Binding(get: { app.automaticControl.requested ? 1 : 0 }, set: { value in model.act { app.controlMode.selectedSegment = value; app.controlModeChanged() } })) {
-                    Text("macOS 原生处理").tag(0); Text("MiPad2Mac 控制").tag(1)
+                    Text("macOS原生处理").tag(0); Text("MiPad2Mac控制").tag(1)
                 }
                 HStack(spacing: 12) {
                     Text("状态"); Spacer(minLength: 12)
@@ -178,7 +188,7 @@ struct SettingsDetail: View {
                     }
                 }
             } footer: {
-                Text("当前仅支持触控笔输入。")
+                Text("支持小米平板DP-in模式下的触控笔输入，已获取Root权限的设备可额外启用原生多指触控。")
             }
             SettingsSection {
                 SettingsPicker("目标显示器", selection: Binding(get: { app.screenPicker.indexOfSelectedItem }, set: { value in model.act { app.selectTargetDisplay(value) } })) {
@@ -189,52 +199,52 @@ struct SettingsDetail: View {
                 }
                 Toggle("水平翻转", isOn: Binding(get: { app.flipX.state == .on }, set: { value in model.act { app.flipX.state = value ? .on : .off; app.mappingChanged() } }))
                 Toggle("垂直翻转", isOn: Binding(get: { app.flipY.state == .on }, set: { value in model.act { app.flipY.state = value ? .on : .off; app.mappingChanged() } }))
-            } header: { Text("显示器") } footer: { footerNote("“跟随系统”自动适配目标显示器的旋转，也可手动指定角度；旋转方向自动保存。修改映射会结束当前笔画，处理方式保持不变。目标显示器仅用于本次运行，不会自动保存；手动选屏后不会被自动识别覆盖。显示的是逻辑分辨率。") }
+            } header: { Text("显示器") } footer: { footerNote("旋转方向默认跟随系统显示设置，手动指定后会持久保存；目标显示器选择仅在本次运行期间生效。分辨率以逻辑像素计。") }
+        }
+    }
+
+    private var penInput: some View {
+        Group {
             SettingsSection {
                 Toggle(isOn: Binding(get: { app.output.tabletEnabled }, set: { value in model.act { app.setTabletOutput(value) } })) {
-                    Text("压力与倾斜"); settingDescription("向支持的绘画软件发送笔压与倾斜数据。")
+                    Text("压力与倾斜"); settingDescription("向绘画与批注应用输出笔压与倾斜角度。")
                 }.accessibilityLabel("压力与倾斜")
-                HStack(spacing: 12) {
-                    Toggle("惯性滚动", isOn: Binding(get: { app.output.momentumEnabled }, set: { value in model.act { app.output.momentumEnabled = value } }))
-                    ExplanationButton(text: "仅用于浏览模式的滚动，对所有应用生效，默认开启并自动保存。\n\n快速滑动后抬笔，内容沿原方向继续滚动并逐渐停止。延续距离主要取决于速度，笔压仅小幅调整距离，不用于切换模式。\n\n停稳后抬笔不继续滚动；再次落笔、切换应用、目标失效或释放控制时停止。横向与纵向使用同一设置，不影响点击、拖选或绘画。", label: "惯性滚动说明")
-                }
-                settingDescription("浏览时抬笔继续滚动；停稳不续滚，再次落笔立即停止。")
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 12) {
                         Text("笔尖模糊触控")
                         Spacer()
                         Text(app.output.buttonPreferences.radius == 0 ? "关闭" : "\(Int(app.output.buttonPreferences.radius))点")
                             .monospacedDigit().foregroundStyle(.secondary)
-                        ExplanationButton(text: "点按小按钮附近时，尝试点击范围内最近的可用按钮。范围按按钮边缘计算，单位为屏幕逻辑点；默认6点，0关闭。\n\n原生窗口的关闭、最小化和绿色按钮在浏览、指针及绘画模式中均可尝试，包括本软件窗口。只有系统提供可靠按钮位置时生效，不采用固定位置；自绘窗口按钮可能无法识别。\n\n普通内容小按钮仍需完整核对，绘画画布不吸附。文字和已命中的控件不吸附；顶栏拖动、滚动和长按右键保留原始位置。候选相近、查询失败、按钮隐藏或被遮挡时保留原始点按；窗口改变则取消点击。设置自动保存，与长按和双击防抖分别设置；调整后抬笔重新落下。", label: "笔尖模糊触控说明")
+                        ExplanationButton(text: "点按位于小型按钮或窗口左上角红黄绿控制按钮附近时，自动吸附至设定半径内最近的有效控件（默认6逻辑点，设为0关闭）。\n\n不作用于文本选区、标题栏拖动及绘画画布；控件无法识别或窗口状态变化时维持原始落点。", label: "笔尖模糊触控说明")
                     }
                     SettingsIntegerSlider(value: Binding(get: { app.output.buttonPreferences.radius }, set: { value in
                         model.act { app.output.changeButtonRadius(value) }
                     }), label: "笔尖模糊触控", distanceTicks: true)
-                    settingDescription("尝试点中附近的小按钮；0关闭，无法可靠识别时保留原始点击。")
+                    settingDescription("自动吸附邻近小型按钮与窗口控制按钮，设为0关闭。")
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 12) {
                         Text("双击与三击防抖")
                         Spacer()
                         Text(clickJitterValueLabel).monospacedDigit().foregroundStyle(.secondary)
-                        ExplanationButton(text: "用于接续双击、三击，允许落笔位置稍有偏移和点按中轻微移动。0–18表示增加的容差，单位为逻辑点，默认中（4）。\n\n无（0）保留原判定：落笔间距小于5点，点按中移动小于4点。默认允许间距小于9点、移动小于8点；启用额外容差时，连续点击以第一下的位置为基准。\n\n数值越大，邻近点击越容易合并。不改变系统双击时间、鼠标移动、开始滚动的门槛或绘画输出。设置自动保存，与长按防抖分别设置；长按防抖只影响停笔等待右键。", label: "双击与三击防抖说明")
+                        ExplanationButton(text: "放宽连续双击、三击时的落点偏移容差（0–18逻辑点，默认4），提升双击打开与三击选段的识别稳定性。\n\n容差过大可能将相邻的两次单击合并判定为双击。", label: "双击与三击防抖说明")
                     }
                     SettingsIntegerSlider(value: Binding(get: { app.output.clickPreferences.jitterTolerance }, set: { value in
                         model.act { app.output.changeClickTolerance(value) }
                     }), label: "双击与三击防抖")
-                    settingDescription("容忍连续点按的偏移；过大可能合并邻近点击。")
+                    settingDescription("放宽连续点击的位置偏移容差，过大可能合并相邻单击。")
                 }
                 LabeledContent("虚拟按键") {
                     Text("暂不支持").foregroundStyle(.secondary)
-                    ExplanationButton(text: "小米平板当前固件向Mac提供的笔数据不包含捏、双击或滑动笔杆等手势数据。硬件连接未提供这些数据，MiPad2Mac无法获取并适配为虚拟按键。", label: "虚拟按键暂不支持的原因")
+                    ExplanationButton(text: "当前平板固件未通过USB HID向Mac上报捏合、双击或滑动笔杆事件，暂无法映射为快捷键。", label: "虚拟按键说明")
                 }
-            } header: { Text("笔输入") } footer: { EmptyView() }
+            } header: { Text("触控笔") } footer: { EmptyView() }
             SettingsSection {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("长按右键")
                         HStack(spacing: 12) {
-                            Button("遇到问题，无法触发？") { showLongPressHelp(section: 0) }
+                            Button("排查步骤…") { showLongPressHelp(section: 0) }
                             Button("兼容设置…") { showLongPressHelp(section: 1) }
                         }.buttonStyle(.link).font(.callout)
                     }
@@ -256,62 +266,23 @@ struct SettingsDetail: View {
                         Text("长按防抖")
                         Spacer()
                         Text(jitterValueLabel).monospacedDigit().foregroundStyle(.secondary)
-                        ExplanationButton(text: "用于等待长按右键时容忍笔尖抖动。数值越大，开始拖动前也需移动更远；不改变长按等待时间或双击、三击的位置容差。\n\n可选择0–18的任一整数，单位为逻辑点。\n\n默认中（4），保留原有手感。无（0）不容忍实际位移，但完全静止仍可触发长按右键。\n\n设置自动保存；绘画模式不受影响。", label: "长按防抖说明")
+                        ExplanationButton(text: "长按判定期间允许的笔尖微小位移容差（0–18逻辑点，默认4）。容差越大越不易因轻微抖动中断长按，但进入拖动所需的起始位移也相应增大。", label: "长按防抖说明")
                     }
                     SettingsIntegerSlider(value: Binding(get: { app.output.longPress.jitterFilter.tolerance }, set: { value in
                         model.act { app.output.changeLongPress { $0.jitterFilter = LongPressJitterFilter(tolerance: value) } }
                     })).disabled(!app.output.longPress.enabled)
-                    settingDescription("数值越大，越能容忍笔尖抖动；开始拖动也需移动更远。")
+                    settingDescription("容差越大越不易中断长按，但触发拖动所需的起始位移也相应增大。")
                 }
             } header: { Text("长按右键") } footer: { EmptyView() }
-            SettingsSection("手指输入") {
-                Toggle("启用手指输入", isOn: Binding(
-                    get: { app.fingerTouchEnabled },
-                    set: { value in model.act { app.setFingerTouchEnabled(value) } }
-                ))
-                Toggle("自然滚动方向", isOn: Binding(
-                    get: { app.output.touchPreferences.naturalScrolling },
-                    set: { value in model.act { app.output.touchPreferences.naturalScrolling = value } }
-                )).disabled(!app.fingerTouchEnabled)
-                Toggle("双指捏合缩放", isOn: Binding(
-                    get: { app.output.touchPreferences.twoFingerZoomEnabled },
-                    set: { value in model.act { app.output.touchPreferences.twoFingerZoomEnabled = value } }
-                )).disabled(!app.fingerTouchEnabled)
-                Picker("单指长按", selection: Binding(
-                    get: { app.output.touchPreferences.longPressAction },
-                    set: { value in model.act { app.output.touchPreferences.longPressAction = value } }
-                )) {
-                    ForEach(FingerLongPressAction.allCases, id: \.self) { action in
-                        Text(action.title).tag(action)
-                    }
-                }.disabled(!app.fingerTouchEnabled)
-                Picker("三指手势", selection: Binding(
-                    get: { app.output.touchPreferences.threeFingerMode },
-                    set: { value in model.act { app.output.touchPreferences.threeFingerMode = value } }
-                )) {
-                    ForEach(ThreeFingerGestureMode.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }.disabled(!app.fingerTouchEnabled)
-                Toggle("四指捏合／张开（启动台／显示桌面）", isOn: Binding(
-                    get: { app.output.touchPreferences.fourFingerPinchEnabled },
-                    set: { value in model.act { app.output.touchPreferences.fourFingerPinchEnabled = value } }
-                )).disabled(!app.fingerTouchEnabled)
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("笔手防误触与边缘过滤", isOn: Binding(
-                        get: { app.output.touchPreferences.palmRejectionEnabled },
-                        set: { value in model.act { app.output.touchPreferences.palmRejectionEnabled = value } }
-                    )).disabled(!app.fingerTouchEnabled)
-                    settingDescription("触控笔使用及抬笔后 0.3 秒内屏蔽手指输入，同时过滤屏幕极边缘的静止握持手指。")
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    Toggle("检测到 Root 时自动注入", isOn: Binding(
-                        get: { app.rootTouchHelper.autoInjectEnabled },
-                        set: { value in model.act { app.setFingerTouchAutoInject(value) } }
-                    ))
-                    settingDescription("平板开启 USB 调试并具备 Root 时，在内存临时解锁原生 914 字节多指 + 笔 HID；不修改系统分区，重启平板自动还原。")
-                }
-                LabeledContent("Root 与触控状态") {
+        }
+    }
+
+    private var touchInput: some View {
+        let fingerAvailable = app.canEnableFingerTouch
+        let fingerActive = fingerAvailable && app.fingerTouchEnabled
+        return Group {
+            SettingsSection {
+                LabeledContent("通道与Root状态") {
                     HStack(spacing: 8) {
                         Text(app.rootTouchHelper.state.summary)
                             .foregroundStyle(fingerTouchStatusColor)
@@ -328,9 +299,143 @@ struct SettingsDetail: View {
                             .controlSize(.small)
                             .disabled(app.rootTouchHelper.state.isChecking)
                         }
-                        ExplanationButton(text: "小米平板固件默认检测到 Mac 的 USB-PD 标识后会隐藏多点触控描述符。\n\n已 Root 并开启 USB 调试的平板，可由 MiPad2Mac 通过内存级 bind-mount 临时解除该屏蔽（仅改 1 字节路径特征，不改动 /odm 分区、不影响快充，重启自动恢复）。未 Root 的平板将保持纯触控笔模式。", label: "手指输入与 Root 自动注入说明")
+                        ExplanationButton(text: "小米平板在DP-in模式下连接Mac时，默认仅开放触控笔通道并隐藏触摸屏描述符。\n\n对已获取Root权限并开启USB调试的设备，可在内存tmpfs中临时放开原生10指+触控笔组合HID，不修改系统分区、不影响PD快充，平板重启后自动还原。未Root设备可继续正常使用触控笔。", label: "Root解锁多指说明")
                     }
                 }
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("检测到Root时自动注入", isOn: Binding(
+                        get: { app.rootTouchHelper.autoInjectEnabled },
+                        set: { value in model.act { app.setFingerTouchAutoInject(value) } }
+                    ))
+                    settingDescription("设备开启USB调试且具备Root权限时，在内存中自动解锁原生多指HID通道；不写入系统分区，重启自动还原。")
+                }
+            } header: { Text("Root解锁多指") } footer: {
+                footerNote("仅当设备已具备Root权限或已开放原生多指HID通道时，下方「启用手指输入」方可使用。")
+            }
+            SettingsSection("多指触控") {
+                Toggle("启用手指输入", isOn: Binding(
+                    get: { fingerActive },
+                    set: { value in model.act { app.setFingerTouchEnabled(value) } }
+                )).disabled(!fingerAvailable)
+                Toggle("自然滚动方向", isOn: Binding(
+                    get: { app.output.touchPreferences.naturalScrolling },
+                    set: { value in model.act { app.output.changeTouch { $0.naturalScrolling = value } } }
+                )).disabled(!fingerActive)
+                Toggle("双指捏合缩放", isOn: Binding(
+                    get: { app.output.touchPreferences.twoFingerZoomEnabled },
+                    set: { value in model.act { app.output.changeTouch { $0.twoFingerZoomEnabled = value } } }
+                )).disabled(!fingerActive)
+                SettingsPicker("单指长按", selection: Binding(
+                    get: { app.output.touchPreferences.longPressAction },
+                    set: { value in model.act { app.output.changeTouch { $0.longPressAction = value } } }
+                )) {
+                    ForEach(FingerLongPressAction.allCases, id: \.self) { action in
+                        Text(action.title).tag(action)
+                    }
+                }.disabled(!fingerActive)
+                SettingsPicker("三指手势", selection: Binding(
+                    get: { app.output.touchPreferences.threeFingerMode },
+                    set: { value in model.act { app.output.changeTouch { $0.threeFingerMode = value } } }
+                )) {
+                    ForEach(ThreeFingerGestureMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }.disabled(!fingerActive)
+                Toggle("四指／五指捏合（启动台与显示桌面）", isOn: Binding(
+                    get: { app.output.touchPreferences.fourFingerPinchEnabled },
+                    set: { value in model.act { app.output.changeTouch { $0.fourFingerPinchEnabled = value } } }
+                )).disabled(!fingerActive)
+            }
+            SettingsSection("笔手防误触") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("笔手防误触与边缘过滤", isOn: Binding(
+                        get: { app.output.touchPreferences.palmRejectionEnabled },
+                        set: { value in model.act { app.output.changeTouch { $0.palmRejectionEnabled = value } } }
+                    )).disabled(!fingerActive)
+                    settingDescription("触控笔书写或绘画期间自动屏蔽手掌与手指输入，避免中断笔迹；多指操作时自动忽略左右边缘握持触点。")
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        Text("防误触保护时延")
+                        Spacer()
+                        Text(penCooldownValueLabel).monospacedDigit().foregroundStyle(.secondary)
+                        ExplanationButton(text: "触控笔悬停、书写、绘画期间及离屏后的设定时延内（0ms–1.5秒，默认300ms），自动忽略手掌与手指触控，避免笔手冲突。\n\n需要快速切换为手指操作时可调小该值；书写绘画时手掌贴屏较久可适当调大；设为0ms关闭笔手屏蔽。", label: "防误触保护时延说明")
+                    }
+                    SettingsIntegerSlider(
+                        value: Binding(
+                            get: { app.output.touchPreferences.penCooldownMilliseconds / 100 },
+                            set: { value in model.act { app.output.changeTouch { $0.penCooldownMilliseconds = value * 100 } } }
+                        ),
+                        label: "防误触保护时延",
+                        range: 0...15,
+                        customTickLabels: [0: "关闭", 3: "300ms", 6: "600ms", 10: "1.0秒", 15: "1.5秒"],
+                        accessibilityFormatter: { index in
+                            if index == 0 { return "关闭" }
+                            return index < 10 ? "\(index * 100)毫秒" : String(format: "%.1f秒", Double(index) / 10)
+                        }
+                    ).disabled(!fingerActive || !app.output.touchPreferences.palmRejectionEnabled)
+                    settingDescription("触控笔离屏后继续抑制手指输入的保护时长。")
+                }
+            }
+        }
+    }
+
+    private var utilities: some View {
+        Group {
+            SettingsSection {
+                HStack(spacing: 12) {
+                    Toggle("惯性滚动", isOn: Binding(get: { app.output.momentumEnabled }, set: { value in model.act { app.output.momentumEnabled = value } }))
+                    ExplanationButton(text: "在触控笔浏览模式、手指单指浏览及双指滚屏下，快速滑动并离屏后按初速度继续惯性滑行，再次触碰或移动物理鼠标即刻停止。\n\n该设置不影响常规点击、拖拽与绘画输入。", label: "惯性滚动说明")
+                }
+                settingDescription("适用于触控笔与手指滚动：快速滑动离屏后维持惯性滑行，轻触即停。")
+            } header: { Text("滚动体验") } footer: { EmptyView() }
+            SettingsSection {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("输入时自动弹出悬浮触控键盘", isOn: Binding(
+                        get: { app.floatingKeyboard.enabled },
+                        set: { value in model.act { app.setFloatingKeyboardEnabled(value) } }
+                    ))
+                    settingDescription("仅在手指或触控笔点击激活文本输入框时显示26键悬浮键盘（物理鼠标点击不触发），支持双击Shift锁定大写、符号页切换、顶部拖动条定位与右下角缩放。")
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        Text("键盘缩放比例")
+                        Spacer()
+                        Text(keyboardSizeValueLabel).monospacedDigit().foregroundStyle(.secondary)
+                        ExplanationButton(text: "调节悬浮触控键盘的界面缩放比例（70%–150%，默认100%）。\n\n拖动滑块时实时显示尺寸预览，释放后自动收起；亦可通过键盘右下角缩放把手直接调整并持久保存。", label: "键盘缩放比例说明")
+                    }
+                    SettingsContinuousSlider(
+                        value: Binding(
+                            get: { app.floatingKeyboard.scale },
+                            set: { nextScale in
+                                model.act {
+                                    app.floatingKeyboard.setScale(nextScale, anchorTopLeft: false)
+                                }
+                            }
+                        ),
+                        label: "键盘缩放比例",
+                        range: FloatingKeyboardController.minScale...FloatingKeyboardController.maxScale,
+                        defaultValue: FloatingKeyboardController.defaultScale,
+                        minLabel: "70%",
+                        defaultLabel: "推荐 100%",
+                        maxLabel: "150%",
+                        accessibilityFormatter: { scale in "\(Int((scale * 100).rounded()))%" },
+                        onEditingChanged: { editing in
+                            if editing {
+                                if let anchor = model.keyboardSliderAnchor.currentAnchor() {
+                                    app.floatingKeyboard.beginSizePreview(sliderRect: anchor.rect, screenFrame: anchor.screenFrame)
+                                }
+                            } else {
+                                app.floatingKeyboard.endSizePreview()
+                            }
+                        }
+                    )
+                    .background(ScreenRectReporter(box: model.keyboardSliderAnchor))
+                    .disabled(!app.floatingKeyboard.enabled)
+                    settingDescription("无极拖动滑块并在上方或下方实时预览尺寸，释放后自动收起；亦可直接拖拽键盘右下角缩放把手调节。")
+                }
+            } header: { Text("悬浮触控键盘") } footer: {
+                footerNote("仅在启用控制且平板产生点击后按需检测输入焦点，面板隐藏时不占用后台定时轮询。")
             }
         }
     }
@@ -358,6 +463,16 @@ struct SettingsDetail: View {
         let level = LongPressJitterFilter(tolerance: value)
         if value == ClickPreferences.defaultTolerance { return "中 · 4（默认）" }
         return LongPressJitterFilter.landmarks.contains(level) ? "\(level.title) · \(Int(value))" : String(Int(value))
+    }
+    private var penCooldownValueLabel: String {
+        let ms = Int(app.output.touchPreferences.penCooldownMilliseconds.rounded())
+        if ms == 0 { return "关闭" }
+        if ms == Int(TouchPreferences.defaultPenCooldownMs) { return "300ms（默认）" }
+        return ms < 1000 ? "\(ms)ms" : String(format: "%.1f秒", Double(ms) / 1000.0)
+    }
+    private var keyboardSizeValueLabel: String {
+        let percent = Int((app.floatingKeyboard.scale * 100).rounded())
+        return percent == 100 ? "100%（推荐）" : "\(percent)%"
     }
     private var longPressHelp: some View {
         VStack(spacing: 0) {
@@ -479,14 +594,14 @@ struct SettingsDetail: View {
             SettingsSection {
                 LabeledContent("控制与事件发送") {
                     status(app.accessibilityAllowed && app.postAllowed ? "已授权" : "未授权", good: app.accessibilityAllowed && app.postAllowed)
-                    Button("申请权限…") { model.act { app.requestPermissions() } }.disabled(app.accessibilityAllowed && app.postAllowed)
+                    Button("去授权…") { model.act { app.requestPermissions() } }.disabled(app.accessibilityAllowed && app.postAllowed)
                 }
                 LabeledContent("输入监控") {
                     status(app.inputAllowed ? "已授权" : "未授权", good: app.inputAllowed)
-                    Button("申请权限…") { model.act { app.requestInputPermission() } }.disabled(app.inputAllowed)
+                    Button("去授权…") { model.act { app.requestInputPermission() } }.disabled(app.inputAllowed)
                 }
-            } header: { Text("所需权限") } footer: { footerNote("选择MiPad2Mac控制后，权限、笔设备和目标屏幕就绪时尝试启用。授权后点“重新检查”；若系统提示需重开应用，请按提示操作。") }
-            SettingsSection { HStack { Text("权限检查"); help("macOS 27 的控制权限名为“设备控制和数据访问”，旧系统称“辅助功能”。两种权限分别申请，已授权按钮不可重复申请。"); Spacer(); Button("重新检查") { model.act { app.refreshPermissions() } } } }
+            } header: { Text("所需权限") } footer: { footerNote("两项权限齐全且设备就绪后将自动接管输入。完成授权后请点击「重新检查」；如系统提示重启应用，按提示操作即可。") }
+            SettingsSection { HStack { Text("权限状态"); help("在macOS 27中对应「设备控制和数据访问」，早期系统对应「辅助功能」。请在系统设置中分别启用。"); Spacer(); Button("重新检查") { model.act { app.refreshPermissions() } } } }
             PermissionRecoverySection(expandForMigration: !app.permissionsReady && !app.startupCoordinator.notices.isEmpty)
 
         }
@@ -506,14 +621,14 @@ struct SettingsDetail: View {
                     Text(app.sampleLabel.stringValue)
                     DisclosureGroup("原始报文") { Text(app.packetLabel.stringValue).font(.system(.caption, design: .monospaced)) }
                 } else { Text("监控已暂停").foregroundStyle(.secondary) }
-                LabeledContent("输入速率") { Button("测试 15 秒") { model.act { app.startRateTest() } }.disabled(!app.monitoring || app.rateTestActive) }
+                LabeledContent("输入速率") { Button("测试15秒") { model.act { app.startRateTest() } }.disabled(!app.monitoring || app.rateTestActive) }
                 if app.monitoring { Text(app.rateTestLabel.stringValue).font(.callout).foregroundStyle(.secondary) }
             }
             SettingsSection {
                 SettingsPicker("采集操作", selection: Binding(get: { app.capturePicker.indexOfSelectedItem }, set: { app.capturePicker.selectItem(at: $0); model.generation += 1 })) {
                     ForEach(Array(app.capturePicker.itemTitles.enumerated()), id: \.offset) { Text($0.element).tag($0.offset) }
                 }
-                LabeledContent("笔报文诊断") { help("仅采集已打开的笔接口。每次最多 30 秒、12000 条、2 MiB；新采集替换旧原始数据，导出包含最近一次采集。请在操作前后静置对照。"); Button("采集 30 秒") { model.act { app.startPenCapture() } }.disabled(!app.monitoring || app.captureActive) }
+                LabeledContent("笔报文诊断") { help("仅采集已打开的笔接口。每次最多30秒、12000条、2MiB；新采集会替换旧数据，导出包含最近一次采集。操作前后建议静置对照。"); Button("采集30秒") { model.act { app.startPenCapture() } }.disabled(!app.monitoring || app.captureActive) }
                 Text(app.captureLabel.stringValue).font(.callout).foregroundStyle(.secondary)
             }
             SettingsSection("测试记录") {
@@ -535,22 +650,22 @@ struct SettingsDetail: View {
                     }
                 }
             } header: { Text("自定义笔设备") } footer: {
-                footerNote("手动选择仅用于本次连接。确认使用正常后，在控制页单独保存；下次连接会核对设备身份和完整报文格式。")
+                footerNote("手动选择的设备仅在本次连接生效；确认工作正常后可在「设备与显示」页保存，后续连接自动识别。")
             }
             SettingsSection {
                 Toggle(isOn: Binding(get: { app.settingsPage.materialToggle.state == .on }, set: { value in model.act { app.settingsPage.materialToggle.state = value ? .on : .off; app.settingsPage.materialChanged() } })) {
-                    Text("透明侧栏"); settingDescription("采用系统侧栏材质，遵循降低透明度设置。")
+                    Text("透明侧栏"); settingDescription("启用macOS原生侧栏半透明材质。")
                 }.accessibilityLabel("透明侧栏")
                 SettingsPicker("关闭窗口时", selection: Binding(get: { app.settingsPage.closePicker.indexOfSelectedItem }, set: { value in model.act { app.settingsPage.closePicker.selectItem(at: value); app.settingsPage.closeChanged() } })) {
-                    Text("留在菜单栏").tag(0); Text("保留 Dock 图标").tag(1); Text("退出软件").tag(2)
+                    Text("驻留菜单栏").tag(0); Text("保留Dock图标").tag(1); Text("退出应用").tag(2)
                 }
-            } header: { Text("外观与窗口") } footer: { footerNote("留在菜单栏时隐藏 Dock 图标，笔控制继续运行。") }
+            } header: { Text("外观与窗口") } footer: { footerNote("驻留菜单栏时将隐藏Dock图标，输入控制继续在后台运行。") }
             SettingsSection {
-                Toggle("登录 Mac 时自动启动", isOn: Binding(get: { app.settingsPage.loginToggle.state == .on }, set: { value in model.act { app.settingsPage.loginToggle.state = value ? .on : .off; app.settingsPage.loginChanged() } }))
+                Toggle("登录Mac时自动启动", isOn: Binding(get: { app.settingsPage.loginToggle.state == .on }, set: { value in model.act { app.settingsPage.loginToggle.state = value ? .on : .off; app.settingsPage.loginChanged() } }))
                 if !app.settingsPage.loginStatus.isHidden { Text(app.settingsPage.loginStatus.stringValue).foregroundStyle(.orange) }
                 if !app.settingsPage.loginError.stringValue.isEmpty { Text(app.settingsPage.loginError.stringValue).foregroundStyle(.red) }
-                LabeledContent("登录项管理") { Button("系统设置…") { app.settingsPage.openLoginSettings() }; Button("重新检查") { model.act { app.settingsPage.refresh() } } }
-            } header: { Text("启动") } footer: { footerNote("登录启动留在菜单栏。主动打开时显示主窗口；缺少必要权限时进入权限检查页。登录项待批准时，请在“通用 → 登录项与扩展”允许MiPad2Mac。") }
+                LabeledContent("登录项管理") { Button("打开系统设置…") { app.settingsPage.openLoginSettings() }; Button("重新检查") { model.act { app.settingsPage.refresh() } } }
+            } header: { Text("启动") } footer: { footerNote("登录自启默认静默驻留菜单栏，不主动弹出主窗口。若状态显示待批准，请在「通用 → 登录项与扩展」中允许MiPad2Mac。") }
         }
     }
     private var about: some View {
@@ -561,10 +676,13 @@ struct SettingsDetail: View {
                     VStack(alignment: .leading, spacing: 5) {
                         Text("MiPad2Mac \(appVersion)").font(.title2.bold())
                         Text("作者：力利欧 @L245T\nPowered by GPT6-Astra")
+                        Text("Coding致谢：ChatGPT、Gemini")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
                 }.padding(.vertical, 8)
-                LabeledContent("开源项目") { Button("打开 GitHub") { app.openProject() } }
-            } footer: { footerNote("小米平板 DP-in 笔输入适配工具。基于 macOS 27 开发，macOS 26 暂未测试。") }
+                LabeledContent("开源项目") { Button("打开GitHub") { app.openProject() } }
+            } footer: { footerNote("小米平板DP-in触控笔与多指触控适配工具。基于macOS 27开发，macOS 26暂未测试。") }
             SettingsSection {
                 SettingsPicker("更新渠道", selection: Binding(get: { app.updateChecker.channel }, set: { value in model.act { app.updateChecker.selectChannel(value) } })) {
                     ForEach(UpdateChannel.allCases, id: \.rawValue) { Text($0.title).tag($0) }
@@ -589,7 +707,7 @@ struct SettingsDetail: View {
                 footerNote("后台检查只提示新版本，不自动下载或安装。手动检查不受所选周期限制。")
             }
             SettingsSection("赞助") {
-                Text("如果这个工具对你有帮助，欢迎自愿赞助。")
+                Text("如本工具对你有所帮助，欢迎自愿赞助支持。")
                 HStack(alignment: .top, spacing: 24) { sponsor("微信", file: "wechat", ext: "png"); sponsor("支付宝", file: "alipay", ext: "jpg") }.frame(maxWidth: .infinity)
             }
         }

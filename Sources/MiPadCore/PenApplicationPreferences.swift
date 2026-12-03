@@ -229,6 +229,33 @@ public enum PenHitRegion: Equatable {
         if boundary != nil || readOnlyText { return .content }
         return .unknown
     }
+
+    /// Finger touch follows mobile/tablet scrolling conventions: inside a scrollable container,
+    /// short taps on buttons, switches, or pickers still click on lift, while dragging scrolls the container.
+    /// Only genuinely draggable controls (sliders, scrollbars, splitters, titlebars, toolbars, menus,
+    /// and editable text fields) remain direct pointer drag targets.
+    public static func classifyForFinger(nodes: [PenHitNode]) -> Self {
+        let containers = ["AXWebArea", "AXScrollArea", "AXList", "AXTable", "AXOutline", "AXBrowser"]
+        let boundary = nodes.firstIndex { containers.contains($0.role) }
+        let prefix = boundary.map { Array(nodes.prefix($0 + 1)) } ?? nodes
+        let directDragControls = ["AXToolbar", "AXTitleBar", "AXScrollBar", "AXMenuBar", "AXMenu", "AXMenuItem",
+                                  "AXSlider", "AXSplitter", "AXValueIndicator", "AXIncrementor"]
+        let nonScrollControlsOutsideContainer = ["AXButton", "AXCheckBox", "AXRadioButton", "AXComboBox",
+                                                 "AXPopUpButton", "AXTabGroup"]
+        var readOnlyText = false
+        for node in prefix {
+            if directDragControls.contains(node.role) { return .chrome }
+            if node.role == "AXTextField" || node.role == "AXTextArea" {
+                guard node.valueEditable == false else { return .chrome }
+                readOnlyText = true
+            }
+            if boundary == nil && nonScrollControlsOutsideContainer.contains(node.role) {
+                return .chrome
+            }
+        }
+        if boundary != nil || readOnlyText { return .content }
+        return .unknown
+    }
 }
 
 /// Geometric fallback only when the application supplies no usable region metadata.

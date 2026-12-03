@@ -19,22 +19,31 @@ final class TabletRootTouchHelper {
 
         var summary: String {
             switch self {
-            case .idle: return "尚未检测"
-            case .activeNativeTouch: return "已就绪（914 字节原生多指 + 笔 HID）"
-            case .checking: return "正在检测平板 Root 与手指触控状态…"
-            case .noADB: return "未找到本机 adb（仅触控笔）"
-            case .noDevice: return "未检测到已授权的 ADB 平板"
-            case .notRooted: return "未检测到 Root（仅触控笔）"
-            case .rootedNotDeployed: return "已检测到 Root（未注入）"
-            case .deployedReady: return "已检测到 Root，已内存注入（进入 DP-in 生效）"
-            case .deployedNeedsReenterDPIn: return "已内存注入，请退出并重进一次扩展屏生效"
-            case .failed(let message): return "检测/注入失败：\(message)"
+            case .idle: return "未检测"
+            case .activeNativeTouch: return "已就绪（原生多指与触控笔）"
+            case .checking: return "正在检测…"
+            case .noADB: return "未检测到ADB工具（仅触控笔）"
+            case .noDevice: return "未检测到ADB设备（仅触控笔）"
+            case .notRooted: return "设备未获取Root权限（仅触控笔）"
+            case .rootedNotDeployed: return "已获取Root权限，待执行内存注入"
+            case .deployedReady: return "已完成内存注入，进入DP-in模式后生效"
+            case .deployedNeedsReenterDPIn: return "已完成内存注入，重新进入DP-in模式后生效"
+            case .failed(let message): return "注入失败：\(message)"
             }
         }
 
         var isChecking: Bool {
             if case .checking = self { return true }
             return false
+        }
+
+        var supportsFingerInput: Bool {
+            switch self {
+            case .activeNativeTouch, .rootedNotDeployed, .deployedReady, .deployedNeedsReenterDPIn:
+                return true
+            default:
+                return false
+            }
         }
     }
 

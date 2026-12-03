@@ -83,7 +83,7 @@ public enum FingerLongPressAction: String, CaseIterable, Equatable {
 
     public var title: String {
         switch self {
-        case .rangeSelect: return "范围选中／拖选（推荐）"
+        case .rangeSelect: return "范围选中与拖选（推荐）"
         case .rightClick: return "右键菜单"
         }
     }
@@ -96,8 +96,8 @@ public enum ThreeFingerGestureMode: String, CaseIterable, Equatable {
 
     public var title: String {
         switch self {
-        case .systemGestures: return "系统手势（调度中心／切桌面）"
-        case .threeFingerDrag: return "三指拖移（拖窗口／选文字）"
+        case .systemGestures: return "系统手势（调度中心与切换桌面）"
+        case .threeFingerDrag: return "三指拖移（移动窗口与框选）"
         case .off: return "关闭"
         }
     }
@@ -110,7 +110,11 @@ public final class TouchPreferences {
     private let threeFingerKey = "fingerTouchThreeFingerMode"
     private let fourFingerPinchKey = "fingerTouchFourFingerPinchEnabled"
     private let palmRejectionKey = "fingerTouchPalmRejectionEnabled"
+    private let penCooldownMsKey = "fingerTouchPenCooldownMs"
     private let longPressActionKey = "fingerTouchLongPressAction"
+
+    public static let defaultPenCooldownMs: Double = 300
+    public static let maxPenCooldownMs: Double = 1500
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -140,6 +144,23 @@ public final class TouchPreferences {
         set { defaults.set(newValue, forKey: palmRejectionKey) }
     }
 
+    public var penCooldownMilliseconds: Double {
+        get {
+            guard let stored = defaults.object(forKey: penCooldownMsKey) as? Double, stored.isFinite else {
+                return Self.defaultPenCooldownMs
+            }
+            return min(Self.maxPenCooldownMs, max(0, (stored / 100).rounded() * 100))
+        }
+        set {
+            let clamped = min(Self.maxPenCooldownMs, max(0, (newValue / 100).rounded() * 100))
+            defaults.set(clamped, forKey: penCooldownMsKey)
+        }
+    }
+
+    public var penCooldownDuration: Double {
+        penCooldownMilliseconds / 1000.0
+    }
+
     public var fourFingerPinchEnabled: Bool {
         get { defaults.object(forKey: fourFingerPinchKey) as? Bool ?? true }
         set { defaults.set(newValue, forKey: fourFingerPinchKey) }
@@ -155,10 +176,11 @@ public final class TouchPreferences {
     }
 }
 
-/// Filters out palm touches during & shortly after pen usage, and rejects stationary edge-grip fingers.
+/// Filters out palm touches during & shortly after pen usage, and rejects stationary side-bezel grip fingers
+/// when another finger is actively touching the screen. Never blocks top menu bar or bottom Dock taps.
 public struct TouchPalmGuard {
     public var cooldownDuration: Double = 0.30
-    public var edgeMargin: Double = 0.025
+    public var sideEdgeMargin: Double = 0.018
     public var inwardReleaseThreshold: Double = 0.035
 
     private var lastPenActivityAt: Double = -Double.infinity
@@ -188,18 +210,24 @@ public struct TouchPalmGuard {
         let activeIDs = Set(contacts.map(\.id))
         ignoredEdgeContacts = ignoredEdgeContacts.filter { activeIDs.contains($0.key) }
 
+        // Only reject stationary left/right bezel grip when another finger is also on the screen,
+        // so intentional single-finger taps near any edge (menu bar, Dock, scrollbars) always work.
+        guard contacts.count >= 2 else {
+            ignoredEdgeContacts.removeAll()
+            return contacts
+        }
+
         var accepted: [TouchContact] = []
         accepted.reserveCapacity(contacts.count)
         for c in contacts {
             if let origin = ignoredEdgeContacts[c.id] {
-                // If an edge-grip finger deliberately swipes inward past threshold, accept it.
-                let movedInward = !isOnEdge(x: c.x, y: c.y)
+                let movedInward = !isOnSideEdge(x: c.x)
                     && hypot(c.x - origin.x, c.y - origin.y) >= inwardReleaseThreshold
                 if movedInward {
                     ignoredEdgeContacts.removeValue(forKey: c.id)
                     accepted.append(c)
                 }
-            } else if isOnEdge(x: c.x, y: c.y) {
+            } else if isOnSideEdge(x: c.x) {
                 ignoredEdgeContacts[c.id] = (c.x, c.y)
             } else {
                 accepted.append(c)
@@ -212,8 +240,8 @@ public struct TouchPalmGuard {
         ignoredEdgeContacts.removeAll()
     }
 
-    private func isOnEdge(x: Double, y: Double) -> Bool {
-        x < edgeMargin || x > (1.0 - edgeMargin) || y < edgeMargin || y > (1.0 - edgeMargin)
+    private func isOnSideEdge(x: Double) -> Bool {
+        x < sideEdgeMargin || x > (1.0 - sideEdgeMargin)
     }
 }
 

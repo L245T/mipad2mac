@@ -4,13 +4,14 @@ import ApplicationServices
 import IOKit.hid
 import MiPadCore
 
-let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.5"
+let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.0"
 
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     let reader = HIDReader()
     let output = PointerOutput()
     let rootTouchHelper = TabletRootTouchHelper()
+    let floatingKeyboard = FloatingKeyboardController()
     var permissionPage: PermissionPage!
     var tabs: SystemSettingsController!
     var automaticControl = AutomaticControl()
@@ -63,8 +64,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     var displays: [CGDirectDisplayID] = []
     var enabled = false
     var fingerTouchEnabled = UserDefaults.standard.object(forKey: "fingerTouchEnabled") as? Bool ?? true
+    var canEnableFingerTouch: Bool { reader.touchSupported || rootTouchHelper.state.supportsFingerInput }
     var latestSample: Sample?
     var timer: Timer?
+    var timerInterval: TimeInterval = 0
     var sleepObserver: NSObjectProtocol?
     var testWindow: NSWindow?
     var rateTime = ProcessInfo.processInfo.systemUptime
@@ -101,11 +104,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         reader.touchFrame = { [weak self] frame in
             guard let self else { return }
-            if self.enabled && self.fingerTouchEnabled { self.output.receiveTouch(frame) }
+            if self.enabled && self.fingerTouchEnabled && self.canEnableFingerTouch { self.output.receiveTouch(frame) }
         }
         rootTouchHelper.onStatusChanged = { [weak self] state in
             guard let self else { return }
-            self.testRecord.append("Root 手指触控：\(state.summary)")
+            self.testRecord.append("Root多指触控：\(state.summary)")
             if state == .deployedNeedsReenterDPIn {
                 self.statusLabel.stringValue = state.summary
             }
@@ -113,9 +116,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         output.longPressDiagnostic = { [weak self] message in self?.testRecord.append(message) }
         output.didPost = { [weak self] in self?.reader.measurement?.recordPost(at: ProcessInfo.processInfo.systemUptime) }
+        output.floatingKeyboardWindowID = { [weak self] in self?.floatingKeyboard.panelWindowID }
+        output.testCanvasWindowID = { [weak self] in
+            guard let test = self?.testWindow, test.isVisible else { return nil }
+            return CGWindowID(test.windowNumber)
+        }
+        output.onTabletTap = { [weak self] point in self?.floatingKeyboard.noteTabletInteraction(at: point) }
+        floatingKeyboard.onScaleChanged = { [weak self] in self?.tabs?.model.sync() }
         applyMonitoring()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.refreshStats() }
-        if let timer { RunLoop.main.add(timer, forMode: .common) }
         NotificationCenter.default.addObserver(self, selector: #selector(displayChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.disable() }
         refreshStats()
@@ -133,6 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         tabs.model.sync()
         if startupCoordinator.presentation.showMainWindow { presentMainWindow() }
         attemptAutoStart()
+        updateRefreshTimer()
         updateChecker.changed = { [weak self] text in self?.updateLabel.stringValue = text }
         updateLabel.stringValue = updateChecker.idleMessage
         updateChecker.start()
@@ -266,7 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc func showPermissions() { refreshPermissions(); tabs.select(.permissions); showSelectedPage() }
     @objc func refreshPermissions() { permissionCheckedAt = -Double.infinity; refreshStats() }
     @objc func showAbout() {
-        NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "MiPad2Mac", .applicationVersion: appVersion, .credits: NSAttributedString(string: "作者：力利欧 @L245T\nPowered by GPT6-Astra\n基于 macOS 27 开发，macOS 26 暂未测试。\n小米平板 DP-in 笔输入适配\n当前仅支持触控笔输入")])
+        NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "MiPad2Mac", .applicationVersion: appVersion, .credits: NSAttributedString(string: "作者：力利欧 @L245T\nPowered by GPT6-Astra\nCoding致谢：ChatGPT、Gemini\n基于macOS 27开发，macOS 26暂未测试。\n小米平板DP-in触控笔与多指触控适配")])
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -299,7 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc func monitoringChanged() {
         monitoring = monitoringToggle.state == .on
         UserDefaults.standard.set(monitoring, forKey: "testMonitoringEnabled")
-        applyMonitoring(); refreshStats()
+        applyMonitoring(); refreshStats(); updateRefreshTimer()
     }
     func applyMonitoring() {
         packetLabel.isHidden = !monitoring; sampleLabel.isHidden = !monitoring
@@ -337,14 +346,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         testRecord.append("压力与倾斜输出：\(active ? "开启" : "关闭")；已结束当前笔画，控制状态保持不变。")
     }
     func setFingerTouchEnabled(_ active: Bool) {
+        guard !active || canEnableFingerTouch else { return }
         fingerTouchEnabled = active
         UserDefaults.standard.set(active, forKey: "fingerTouchEnabled")
-        if !active { output.cancelTouch() }
+        if !active {
+            output.cancelTouch()
+        } else {
+            rootTouchHelper.checkAndDeployIfNeeded(alreadyHasTouchHID: reader.touchSupported, inDPIn: reader.readyForControl)
+        }
         testRecord.append("手指输入：\(active ? "开启" : "关闭")")
     }
     func setFingerTouchAutoInject(_ active: Bool) {
         rootTouchHelper.autoInjectEnabled = active
-        testRecord.append("Root 自动注入：\(active ? "开启" : "关闭")")
+        testRecord.append("Root自动注入：\(active ? "开启" : "关闭")")
         if active {
             rootTouchHelper.checkAndDeployIfNeeded(alreadyHasTouchHID: reader.touchSupported, inDPIn: reader.readyForControl)
         }
@@ -352,18 +366,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func checkOrDeployRootTouch(forceDeploy: Bool = false) {
         rootTouchHelper.checkAndDeployIfNeeded(alreadyHasTouchHID: reader.touchSupported, inDPIn: reader.readyForControl, forceDeploy: forceDeploy)
     }
+    func setFloatingKeyboardEnabled(_ active: Bool) {
+        floatingKeyboard.enabled = active
+        if active && enabled {
+            floatingKeyboard.updateTargetBounds(output.mapping.bounds)
+            floatingKeyboard.start()
+        } else if !active {
+            floatingKeyboard.stop()
+        }
+        testRecord.append("悬浮触控键盘：\(active ? "开启" : "关闭")")
+    }
     @objc func startPenCapture() {
         guard monitoring, !captureActive, reader.deviceCount == 1 else { return }
         reader.penCapture = PenCapture(start: ProcessInfo.processInfo.systemUptime, label: capturePicker.titleOfSelectedItem ?? "笔测试")
         captureActive = true; captureButton.isEnabled = false
         captureLabel.stringValue = "采集中：前 5 秒静置，中间 20 秒操作，最后 5 秒静置。"
         testRecord.append("开始笔接口采集：\(capturePicker.titleOfSelectedItem ?? "")；\(Date())")
+        updateRefreshTimer()
     }
     func finishPenCapture(reason: String) {
         guard captureActive, let capture = reader.penCapture else { return }
         capture.stop(); captureActive = false; captureButton.isEnabled = monitoring
         captureLabel.stringValue = "\(reason) · \(capture.summary)"
         testRecord.append(captureLabel.stringValue)
+        updateRefreshTimer()
     }
     @objc func clearTestRecord() { testRecord.clear() }
     @objc func startRateTest() {
@@ -373,6 +399,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         testRecord.append("开始 15 秒笔输入速率测试")
         rateTestActive = true; rateTestButton.isEnabled = false
         rateTestLabel.stringValue = "测试开始：请连续画圈 15 秒。启用控制时也会统计提交事件；暂停或离笔时间会计入平均值。"
+        updateRefreshTimer()
     }
     func updateRateTest() {
         guard rateTestActive, let m = reader.measurement else { return }
@@ -384,9 +411,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         rateTestActive = false; rateTestButton.isEnabled = true
         rateTestLabel.stringValue = String(format: "15 秒结果：接收 %.1f 条/秒 · 有效坐标 %.1f 条/秒 · 提交 %.1f 次/秒\n坐标变化 %d 次 · 重置 %d 条 · 相邻回调最长间隔 %.1f 毫秒\n应用层统计，含停顿；提交不代表目标应用收到，无数据时不能判断硬件速率。", m.reportRate, m.positionRate, m.postRate, m.positionChanges, m.resetReports, m.maxGap * 1000)
         testRecord.append(rateTestLabel.stringValue)
+        updateRefreshTimer()
     }
     func refreshStats() {
-        defer { tabs?.model.sync() }
+        let windowActive = window != nil && window.isVisible && !window.isMiniaturized
+        defer { if windowActive { tabs?.model.sync() } }
         if captureActive, let capture = reader.penCapture {
             let remaining = capture.start + capture.duration - ProcessInfo.processInfo.systemUptime
             if remaining <= 0 { finishPenCapture(reason: "采集完成") }
@@ -430,7 +459,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         }
         if enabled && !permissionsReady { disable(); statusLabel.stringValue = "权限发生变化，控制已暂停。" }
-        if permissionsRefreshed { attemptAutoStart() }
+        if permissionsRefreshed {
+            attemptAutoStart()
+            updateRefreshTimer()
+        }
         controlMode.selectedSegment = automaticControl.requested ? 1 : 0
         controlSummary.textColor = enabled ? .systemGreen : (automaticControl.requested ? .systemOrange : .systemRed)
         statusLabel.textColor = reader.readyForControl ? .secondaryLabelColor : .systemOrange
@@ -447,12 +479,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     var controlStatusHelp: String {
         if !automaticControl.requested {
-            return "macOS 直接处理触控笔，MiPad2Mac 不接管。光标可能在原来所在的屏幕移动，点击位置可能与笔尖不对应；下方选择的目标屏幕、旋转和翻转此时不生效。建议切换为 MiPad2Mac 控制。原生处理不等于禁用触控笔，也不影响 DP-in 画面。"
+            return "当前由macOS原生处理输入，目标显示器映射、旋转与翻转设置暂不生效；画面输出不受影响，建议切换回MiPad2Mac控制。"
         }
         if enabled {
-            return "MiPad2Mac 独占已知的笔接口，避免 macOS 重复处理，将笔尖映射到目标屏幕并输出点击、拖动；开启压力与倾斜后，也向绘画软件发送数位笔数据。更改映射先结束当前笔画；切换为原生处理或退出后释放接口。DP-in 画面不受影响。"
+            return "已接管平板HID输入通道，将触控笔（及已解锁的多指触控）精确映射至目标显示器。切换回原生处理或退出应用后自动交还系统。"
         }
-        return "已选择 MiPad2Mac 控制，但尚未成功接管。请检查目标显示器、受支持的笔设备和两项权限；必要时点击重新连接。只有显示“MiPad2Mac 控制已开启”才表示软件接管成功。等待期间 macOS 仍可能原生响应触控笔。"
+        return "已请求接管但尚未就绪，请检查目标显示器、平板连接状态及所需系统权限，或点击「重新连接」。"
     }
     var permissionsReady: Bool { accessibilityAllowed && postAllowed && inputAllowed }
     func attemptAutoStart() {
@@ -538,7 +570,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard reader.setExclusive(true) else { return }
         output.mapping = Mapping(bounds: CGDisplayBounds(id), rotation: rotationPreferences.mode.angle(systemAngle: CGDisplayRotation(id)),
                                  flipX: flipX.state == .on, flipY: flipY.state == .on)
+        floatingKeyboard.updateTargetBounds(output.mapping.bounds)
+        if floatingKeyboard.enabled {
+            floatingKeyboard.start()
+        }
+        output.controlActive = true
         enabled = true
+        updateRefreshTimer()
         enableButton.title = "暂停鼠标控制"
         statusItem.button?.title = "HID"
         statusLabel.stringValue = reader.touchSupported
@@ -552,7 +590,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
     func disable() {
         controlNotification.cancel()
+        floatingKeyboard.stop()
+        output.controlActive = false
         output.release(); enabled = false
+        updateRefreshTimer()
         statusLabel.stringValue = automaticControl.requested ? "软件控制已释放，等待设备和目标就绪。" : "macOS 原生处理，软件未接管。"
         reader.setExclusive(false)
         enableButton.title = "启用鼠标控制"
@@ -579,6 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             output.release()
             output.mapping = Mapping(bounds: CGDisplayBounds(displays[index]), rotation: rotationPreferences.mode.angle(systemAngle: CGDisplayRotation(displays[index])),
                                      flipX: flipX.state == .on, flipY: flipY.state == .on)
+            floatingKeyboard.updateTargetBounds(output.mapping.bounds)
             statusLabel.stringValue = "映射已更新，MiPad2Mac 控制继续。"
         } else {
             disable()
@@ -631,7 +673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             return
         }
         alert.messageText = "选择笔设备"
-        alert.informativeText = "请选择平板对应的笔设备。本次选择不会保存；确认定位、点击和绘画正常后，可在控制页单独保存。"
+        alert.informativeText = "请选择平板对应的笔设备。本次选择不会保存；确认定位、点击和绘画正常后，可在设备与显示页单独保存。"
         let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 360, height: 28))
         for candidate in candidates {
             picker.addItem(withTitle: candidate.name + String(format: "（%04x:%04x）", candidate.vendorID, candidate.productID))
@@ -696,9 +738,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         startupCoordinator.userDidOpenWindow()
         presentMainWindow()
     }
+    private func updateRefreshTimer() {
+        let windowActive = window != nil && window.isVisible && !window.isMiniaturized
+        let activeDiagnostics = monitoring || captureActive || rateTestActive
+        let desiredInterval: TimeInterval
+        if windowActive || activeDiagnostics {
+            desiredInterval = 0.5
+        } else if automaticControl.requested && !permissionsReady {
+            desiredInterval = 2.0
+        } else if enabled {
+            desiredInterval = 5.0
+        } else {
+            desiredInterval = 0
+        }
+        guard desiredInterval != timerInterval else { return }
+        timer?.invalidate()
+        timer = nil
+        timerInterval = desiredInterval
+        guard desiredInterval > 0 else { return }
+        let next = Timer(timeInterval: desiredInterval, repeats: true) { [weak self] _ in
+            self?.refreshStats()
+        }
+        next.tolerance = min(1.5, desiredInterval * 0.25)
+        timer = next
+        RunLoop.main.add(next, forMode: .common)
+    }
+
     private func presentMainWindow() {
         NSApp.setActivationPolicy(.regular)
         window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        refreshStats()
+        updateRefreshTimer()
+    }
+    func windowDidMiniaturize(_ notification: Notification) {
+        updateRefreshTimer()
+    }
+    func windowDidDeminiaturize(_ notification: Notification) {
+        refreshStats()
+        updateRefreshTimer()
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === window else { return true }
@@ -711,6 +788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             window.orderOut(nil)
             NSApp.setActivationPolicy(.regular)
         }
+        updateRefreshTimer()
         return false
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

@@ -13,6 +13,9 @@ final class PointerOutput {
     var proximityCount = 0
     var didPost: () -> Void = {}
     var longPressDiagnostic: (String) -> Void = { _ in }
+    var floatingKeyboardWindowID: () -> CGWindowID? = { nil }
+    var testCanvasWindowID: () -> CGWindowID? = { nil }
+    var onTabletTap: (CGPoint) -> Void = { _ in }
     private var gesture = LongPressGesture()
     let longPress: LongPressPreferences
     let navigation: PenNavigationPreferences
@@ -133,7 +136,12 @@ final class PointerOutput {
     private var touchBrakeTapSuppressed = false
     private var touchBrakeOrigin: (id: UInt8, x: Double, y: Double, point: CGPoint)?
     private var fingerRangeSelecting = false
+    private var singleFingerMomentumInverted = false
     private var lastTwoFingerAnchor: CGPoint?
+    private var momentumAnchorCursor: CGPoint?
+    private var contactStartedOnFloatingKeyboard = false
+    private let observeApplications: Bool
+    var controlActive = false
     private var applicationObserver: NSObjectProtocol?
     private var compatibilityContact = false
     private var candidateTarget: pid_t?
@@ -153,6 +161,7 @@ final class PointerOutput {
          diagnosticOwnWindow: Bool = false,
          diagnosticHitUnavailable: @escaping () -> Bool = { false },
          diagnosticWindowUnavailable: @escaping () -> Bool = { false }) {
+        self.observeApplications = observeApplications
         // Only the explicit, isolated local-event diagnostic can scroll its own receiver window.
         self.diagnosticOwnWindow = diagnosticOwnWindow && !observeApplications
         self.diagnosticHitUnavailable = diagnosticOwnWindow && !observeApplications ? diagnosticHitUnavailable : { false }
@@ -176,6 +185,7 @@ final class PointerOutput {
                 self.lastExternalApplication = app
                 self.selectedProfileID = nil; self.selectedProfileName = nil
             }
+            guard self.controlActive else { return }
             // An immediate click may activate its own target. Other activation cancels the contact.
             if app.processIdentifier == self.candidateTarget {
                 self.candidateFrontmost = app.processIdentifier
@@ -248,7 +258,7 @@ final class PointerOutput {
         var windowElement: AXUIElement?
         var buttonElement: AXUIElement?
         var endReason = "层数上限"
-        for _ in 0..<32 {
+        for _ in 0..<64 {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { endReason = "查询超时"; break }
             AXUIElementSetMessagingTimeout(ancestor, Float(min(0.03, remaining)))
@@ -315,6 +325,9 @@ final class PointerOutput {
 
     func changeLongPress(_ edit: (LongPressPreferences) -> Void) {
         release(); edit(longPress)
+    }
+    func changeTouch(_ edit: (TouchPreferences) -> Void) {
+        cancelTouch(); edit(touchPreferences)
     }
     func changeClickTolerance(_ value: Double) {
         release(); clickPreferences.jitterTolerance = value
@@ -410,8 +423,11 @@ final class PointerOutput {
         currentSample = sample
         let contact = sample.touching && sample.inRange && !sample.eraser
         if !isFinger && (contact || sample.inRange) {
-            touchPalmGuard.recordPenActivity(now: now)
-            if multiFingerTouchActive || activeSingleFingerID != nil || touchMomentum.isCoasting { cancelTouch() }
+            if touchPreferences.palmRejectionEnabled && touchPreferences.penCooldownMilliseconds > 0 {
+                touchPalmGuard.cooldownDuration = touchPreferences.penCooldownDuration
+                touchPalmGuard.recordPenActivity(now: now)
+                if multiFingerTouchActive || activeSingleFingerID != nil || touchMomentum.isCoasting { cancelTouch() }
+            }
         }
         if contact && momentum.isCoasting { stopMomentum() }
         if gesture.isIdle && contact && sample.positionValid {
@@ -424,11 +440,15 @@ final class PointerOutput {
             let targetDeadline = now + 0.1
             let hit = target(at: pressLocation, deadline: targetDeadline)
             let topWindow = window(at: pressLocation)
+            let onFloatingKeyboard = topWindow != nil && topWindow?.id == floatingKeyboardWindowID()
+            contactStartedOnFloatingKeyboard = onFloatingKeyboard
             let matchingHit = topWindow == nil || hit?.app?.processIdentifier == topWindow?.app.processIdentifier ? hit : nil
             let resolvedApp = topWindow?.app ?? matchingHit?.app
             let targetApp = matchingHit?.app
             let ownWindow = topWindow?.app.processIdentifier == ProcessInfo.processInfo.processIdentifier
-            let ordinaryWindow = topWindow?.layer == 0 && (!ownWindow || diagnosticOwnWindow)
+            let isTestCanvasWindow = ownWindow && testCanvasWindowID() != nil && topWindow?.id == testCanvasWindowID()
+            let allowOwnScroll = diagnosticOwnWindow || (isFinger && !onFloatingKeyboard && !isTestCanvasWindow)
+            let ordinaryWindow = topWindow?.layer == 0 && (!ownWindow || allowOwnScroll)
             let filePanel = ordinaryWindow && (hit?.panels.contains {
                 PenSystemFilePanel.matches($0, point: pressLocation, windowBounds: topWindow?.bounds,
                                            windowProcessID: topWindow?.app.processIdentifier, windowLayer: topWindow?.layer)
@@ -441,7 +461,7 @@ final class PointerOutput {
             let buttonDeadline = min(targetDeadline, ProcessInfo.processInfo.systemUptime + 0.02)
             // Native window controls apply across app modes, including our own chrome.
             // Keep body controls and drawing canvases on their existing paths.
-            if buttonPreferences.radius > 0, topWindow?.layer == 0,
+            if !onFloatingKeyboard, buttonPreferences.radius > 0, topWindow?.layer == 0,
                let matchingHit, let topWindow, let axWindow = matchingHit.windowElement,
                matchingHit.app?.processIdentifier == topWindow.app.processIdentifier,
                matchingHit.buttonElement == nil,
@@ -454,7 +474,7 @@ final class PointerOutput {
                     longPressDiagnostic("笔尖模糊触控：已找到原生窗口按钮，等待短点按完成后核对")
                 }
             }
-            if appMode != .drawing, ordinaryWindow, buttonPreferences.radius > 0,
+            if !onFloatingKeyboard, appMode != .drawing, ordinaryWindow, buttonPreferences.radius > 0,
                let matchingHit, let topWindow, let axWindow = matchingHit.windowElement,
                matchingHit.app?.processIdentifier == topWindow.app.processIdentifier {
                 if let button = matchingHit.buttonElement {
@@ -476,11 +496,14 @@ final class PointerOutput {
                 }
             }
             if filePanel { longPressDiagnostic("系统文件窗格采用默认\(appMode.title)；应用绘画例外不作用于此窗格") }
-            let unknown = matchingHit?.region == nil || matchingHit?.region == .unknown
-            contactMode = PenBrowseRouting.mode(applicationMode: appMode, region: matchingHit?.region ?? .unknown,
+            let effectiveRegion: PenHitRegion = {
+                guard let matchingHit else { return .unknown }
+                return isFinger ? PenHitRegion.classifyForFinger(nodes: matchingHit.nodes) : matchingHit.region
+            }()
+            let unknown = matchingHit == nil || effectiveRegion == .unknown
+            contactMode = PenBrowseRouting.mode(applicationMode: appMode, region: effectiveRegion,
                 point: pressLocation, windowBounds: topWindow?.bounds, windowLayer: topWindow?.layer,
-                ownWindow: topWindow?.app.processIdentifier == ProcessInfo.processInfo.processIdentifier,
-                allowOwnWindow: diagnosticOwnWindow)
+                ownWindow: ownWindow, allowOwnWindow: allowOwnScroll)
             if buttonTarget?.windowButtonAttribute != nil { contactMode = .pointer }
             fallbackContact = contactMode == .browse && unknown
             fallbackWindow = fallbackContact ? topWindow : nil
@@ -499,10 +522,11 @@ final class PointerOutput {
                 let path = hit?.nodes.map { node in
                     node.role + (node.valueEditable.map { $0 ? "[可编辑]" : "[只读]" } ?? "")
                 }.joined(separator: " → ") ?? "无区域信息"
-                longPressDiagnostic("浏览区域判定：\(targetApp?.bundleIdentifier ?? "未知")；\(path)；\(hit?.endReason ?? "目标查询失败")；区域\(String(describing: hit?.region)) → \(contactMode.title)")
+                longPressDiagnostic("浏览区域判定：\(targetApp?.bundleIdentifier ?? "未知")；\(path)；\(hit?.endReason ?? "目标查询失败")；区域\(String(describing: effectiveRegion)) → \(contactMode.title)")
             }
             let allowLongPress = longPress.enabled || (isFinger && touchPreferences.longPressAction == .rangeSelect)
-            deferredContact = allowLongPress && appMode != .drawing && matchingHit?.region != .chrome && (!unknown || fallbackContact) && (targetApp != nil || fallbackContact) && !multiTapSelection
+            deferredContact = !onFloatingKeyboard && allowLongPress && appMode != .drawing && effectiveRegion != .chrome && (!unknown || fallbackContact) && (targetApp != nil || fallbackContact) && !multiTapSelection
+            if onFloatingKeyboard { contactMode = .pointer }
             if buttonTarget?.windowButtonAttribute != nil { deferredContact = false }
             if multiTapSelection { longPressDiagnostic("连续点按：本次接触保持文字选择，不滚动、不触发长按右键") }
             compatibilityContact = deferredContact && longPress.compatibilityEnabled
@@ -564,21 +588,27 @@ final class PointerOutput {
             momentum.record(mapping.point(x: sample.x, y: sample.y), pressure: Double(sample.pressure) / 8191, now: now)
         }
         // Direct scrolling ends before the separate native momentum phase begins.
-        emitScroll(result.scroll)
+        let invertFingerScroll = isFinger && !touchPreferences.naturalScrolling
+        let scrollEvents = invertFingerScroll
+            ? result.scroll.map { PenScrollEvent(anchor: $0.anchor, phase: $0.phase, horizontal: -$0.horizontal, vertical: -$0.vertical) }
+            : result.scroll
+        emitScroll(scrollEvents)
+        emit(events)
         if result.scroll.contains(where: { $0.phase == .ended }), sample.inRange, !sample.eraser {
+            singleFingerMomentumInverted = invertFingerScroll
             beginMomentum(now: now)
         }
         if result.scroll.contains(where: { $0.phase == .cancelled }) { stopMomentum() }
-        emit(events)
         if gesture.hasScheduledClick { scheduleLongPress() }
         else { longPressTimer?.invalidate(); longPressTimer = nil }
-        if !contact { contactSample = nil; fallbackContact = false; fallbackWindow = nil; buttonTarget = nil; contactButtonIdentity = nil }
+        if !contact { contactSample = nil; fallbackContact = false; fallbackWindow = nil; buttonTarget = nil; contactButtonIdentity = nil; contactStartedOnFloatingKeyboard = false }
         if !isFinger && tabletEnabled && (!sample.inRange || !sample.positionValid || sample.eraser) && inProximity {
             sendProximity(false, at: lastPoint)
         }
     }
     func receiveTouch(_ frame: TouchFrame) {
         let now = ProcessInfo.processInfo.systemUptime
+        touchPalmGuard.cooldownDuration = touchPreferences.penCooldownDuration
         let active = touchPalmGuard.filter(frame.contacts, now: now, enabled: touchPreferences.palmRejectionEnabled)
 
         // All fingers lifted (or suppressed by pen cooldown).
@@ -610,8 +640,8 @@ final class PointerOutput {
                     let liftSample = Sample(x: last.x, y: last.y, touching: false, inRange: true,
                                             pressure: 0, tiltX: 0, tiltY: 0, positionValid: true)
                     postingTouchEvent = true
-                    defer { postingTouchEvent = false }
                     receive(liftSample, isFinger: true)
+                    postingTouchEvent = false
                 }
             }
             return
@@ -804,6 +834,7 @@ final class PointerOutput {
             _ = touchMomentum.cancel()
             return
         }
+        momentumAnchorCursor = nil
         let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             if let event = self.touchMomentum.tick(now: ProcessInfo.processInfo.systemUptime) {
@@ -812,6 +843,7 @@ final class PointerOutput {
             if !self.touchMomentum.isCoasting {
                 self.touchMomentumTimer?.invalidate()
                 self.touchMomentumTimer = nil
+                self.momentumAnchorCursor = nil
             }
         }
         touchMomentumTimer = timer
@@ -823,6 +855,7 @@ final class PointerOutput {
         if let end = touchMomentum.cancel(), notifyTarget {
             _ = sendMomentum(end)
         }
+        momentumAnchorCursor = nil
     }
 
     private func performTouchAction(_ action: TouchAction) {
@@ -995,7 +1028,7 @@ final class PointerOutput {
         currentSample = nil; contactSample = nil
         clicks.reset()
         buttonTarget = nil; contactButtonIdentity = nil; previousClickButton = nil; activeClickButton = nil
-        fallbackContact = false; fallbackWindow = nil; scrollWindow = nil
+        fallbackContact = false; fallbackWindow = nil; scrollWindow = nil; contactStartedOnFloatingKeyboard = false
     }
     private func emitScroll(_ events: [PenScrollEvent]) {
         for event in events {
@@ -1034,6 +1067,9 @@ final class PointerOutput {
             }
             nextWindowValidation = now + 0.05
         }
+        if planned.phase == .began {
+            _ = CGWarpMouseCursorPosition(planned.anchor)
+        }
         guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
                                  wheel1: planned.vertical, wheel2: planned.horizontal, wheel3: 0) else { return false }
         event.location = planned.anchor
@@ -1063,6 +1099,7 @@ final class PointerOutput {
         guard let target = scrollWindow, target.layer == 0,
               momentum.lift(now: now, enabled: momentumEnabled) else { _ = momentum.cancel(); return }
         momentumWindow = target
+        momentumAnchorCursor = nil
         guard validMomentumWindow() else { stopMomentum(notifyTarget: false); return }
         longPressDiagnostic("惯性滚动开始：按速度与有限笔压调整，沿原内容位置减速")
         let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
@@ -1074,7 +1111,10 @@ final class PointerOutput {
             if let event = self.momentum.tick(now: ProcessInfo.processInfo.systemUptime) {
                 if !self.sendMomentum(event) { self.stopMomentum(notifyTarget: false); return }
             }
-            if !self.momentum.isCoasting { self.momentumTimer?.invalidate(); self.momentumTimer = nil; self.momentumWindow = nil }
+            if !self.momentum.isCoasting {
+                self.momentumTimer?.invalidate(); self.momentumTimer = nil; self.momentumWindow = nil
+                self.momentumAnchorCursor = nil
+            }
         }
         momentumTimer = timer; RunLoop.main.add(timer, forMode: .common)
     }
@@ -1087,12 +1127,37 @@ final class PointerOutput {
         momentumTimer?.invalidate(); momentumTimer = nil
         if let end = momentum.cancel(), notifyTarget && validMomentumWindow() { _ = sendMomentum(end) }
         momentumWindow = nil
+        momentumAnchorCursor = nil
+        singleFingerMomentumInverted = false
     }
-    @discardableResult private func sendMomentum(_ planned: PenMomentumEvent) -> Bool {
+    @discardableResult private func sendMomentum(_ planned: PenMomentumEvent, invert: Bool = false) -> Bool {
+        // Distinguish real physical mouse/trackpad movement from our own stylus hover (lastPoint)
+        // and from WindowServer snapping the cursor to planned.anchor:
+        // only abort momentum when the cursor moves away from previous observed, planned.anchor, AND lastPoint.
+        if planned.phase == .began {
+            momentumAnchorCursor = nil
+        } else if planned.phase == .changed, let liveCursor = CGEvent(source: nil)?.location {
+            if let lastObserved = momentumAnchorCursor {
+                let movedFromPrevious = hypot(liveCursor.x - lastObserved.x, liveCursor.y - lastObserved.y) > 4.0
+                let movedFromAnchor = hypot(liveCursor.x - planned.anchor.x, liveCursor.y - planned.anchor.y) > 4.0
+                let movedFromOwnPointer = hypot(liveCursor.x - lastPoint.x, liveCursor.y - lastPoint.y) > 4.0
+                if movedFromPrevious && movedFromAnchor && movedFromOwnPointer {
+                    if let endEvent = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 0, wheel3: 0) {
+                        endEvent.location = planned.anchor
+                        endEvent.setIntegerValueField(.eventSourceUserData, value: bridgeEventTag)
+                        endEvent.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                        endEvent.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
+                        endEvent.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(CGMomentumScrollPhase.end.rawValue))
+                        endEvent.post(tap: .cghidEventTap)
+                    }
+                    return false
+                }
+            }
+            momentumAnchorCursor = liveCursor
+        }
+        let sign: Int32 = (invert || (momentum.isCoasting && singleFingerMomentumInverted)) ? -1 : 1
         guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                                  wheel1: planned.vertical, wheel2: planned.horizontal, wheel3: 0) else { return false }
-        // WindowServer may move the cursor to an injected scroll event's location.
-        let liveCursor = CGEvent(source: nil)?.location ?? lastPoint
+                                  wheel1: planned.vertical * sign, wheel2: planned.horizontal * sign, wheel3: 0) else { return false }
         event.location = planned.anchor
         let phase: CGMomentumScrollPhase
         switch planned.phase { case .began: phase = .begin; case .changed: phase = .continuous; case .ended: phase = .end }
@@ -1101,8 +1166,9 @@ final class PointerOutput {
         event.setIntegerValueField(.scrollWheelEventScrollPhase, value: 0)
         event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(phase.rawValue))
         event.post(tap: .cghidEventTap); didPost(); scrollEventCount += 1
-        // Restore the current position with a move only; never click or drag during a coast.
-        return send(.move, at: liveCursor)
+        // Do NOT call CGWarpMouseCursorPosition at 120Hz during coasting; warping at high frequency
+        // suppresses relative trackpad/mouse movement until momentum completes.
+        return true
     }
     private func sendProximity(_ entering: Bool, at point: CGPoint) {
         guard let event = CGEvent(source: source) else { return }
@@ -1178,6 +1244,11 @@ final class PointerOutput {
             clicks.end(now: now, interval: NSEvent.doubleClickInterval)
             previousClickButton = now - contactStarted < NSEvent.doubleClickInterval ? activeClickButton : nil
             activeClickButton = nil
+            let hitFloatingKeyboard = contactStartedOnFloatingKeyboard
+                || (floatingKeyboardWindowID() != nil && window(at: point)?.id == floatingKeyboardWindowID())
+            if !hitFloatingKeyboard {
+                onTabletTap(point)
+            }
         }
         return true
     }
